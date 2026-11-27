@@ -9,7 +9,7 @@ echo "------------ LLVM IR ------------"
 # 强制重编空 kernel，拿到当前转换 pass 生成的 LLVM IR。
 TRITON_ALWAYS_COMPILE=1 .venv/bin/python third_party/coral/unittest/L02/${kernel}.py
 echo "------------   ASM  ------------"
-set -x
+
 "$sdk_bin/llc" -mattr=+m,+f -target-abi=ilp32 -filetype=asm \
   /tmp/coral-ch02/${kernel}_kernel.ll -o /tmp/coral-ch02/${kernel}_kernel.s
 cat /tmp/coral-ch02/${kernel}_kernel.s

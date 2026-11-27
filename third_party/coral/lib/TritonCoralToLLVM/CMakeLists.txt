@@ -6,6 +6,8 @@ add_triton_library(TritonCoralToLLVM
 
   LINK_LIBS
   TritonIR
+  MLIRArithDialect          # 提供arith::ArithDialect / arith::ConstantOp / arith::AddIOp
+  MLIRArithToLLVM           # 提供arith::populateArithToLLVMConversionPatterns 
   MLIRFuncToLLVM
   MLIRLLVMCommonConversion
   MLIRLLVMDialect
