@@ -1,12 +1,20 @@
 #include "TritonCoralToLLVM/TritonCoralToLLVM.h"
 
+#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
+#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/LoweringOptions.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
-#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
+#include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
+#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/IR/DataLayout.h"
@@ -25,6 +33,24 @@ namespace {
 // 锁定Coral SDK的RV32 ILP32三元组与数据布局
 constexpr llvm::StringLiteral coralTriple = "riscv32-unknown-unknown-elf";
 constexpr llvm::StringLiteral coralDataLayout = "e-m:e-p:32:32-i64:64-n32-S128";
+
+// 判断一个类型是不是RV32IMF标量阶段支持的“纯标量值类型”
+// - i1(布尔/掩码)、i8/i16/i32/i64(整数)、f32(RV32F单精度浮点)
+bool isSupportedScalarType(Type type) {
+  if (auto intTy = dyn_cast<IntegerType>(type)) {
+    unsigned width = intTy.getWidth();
+    return width == 1 || width == 8 || width == 32 || width == 64;
+  }
+  return type.isF32();
+}
+
+// 指向受支持的标量全局地址空间指针(例如：!tt.ptr<i32>、!tt.ptr<f32>、
+// !tt.ptr<i8>)
+bool isGlobalScalarPointer(Type type) {
+  auto pointer = dyn_cast<tt::PointerType>(type);
+  return pointer && pointer.getAddressSpace() == tt::PtrAddrSpace::Global &&
+         isSupportedScalarType(pointer.getPointeeType());
+}
 
 // 将公开 void tt.func降级位llvm.func
 struct FuncLowering : OpConversionPattern<tt::FuncOp> {
@@ -64,54 +90,183 @@ struct ReturnLowering : OpConversionPattern<tt::ReturnOp> {
   }
 };
 
-// 签名转换和访存pattern共用这条约束: 只接受全局地址空间的*i32指针
-bool isGlobalI32Pointer(Type type) {
-  auto pointer = dyn_cast<tt::PointerType>(type);
-  return pointer && pointer.getAddressSpace() == tt::PtrAddrSpace::Global &&
-         pointer.getPointeeType().isInteger(32);
-}
+// 将标量指针偏移tt.addptr(%ptr, %offset)改写为llvm.getelementptr
+struct AddPtrLowering : OpConversionPattern<tt::AddPtrOp> {
+  using OpConversionPattern::OpConversionPattern;
 
-// 无掩码标量i32读(tt.load -> llvm.load)
+  LogicalResult
+  matchAndRewrite(tt::AddPtrOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // 必须从原始 op.getPtr() 读取带元素类型的!tt.ptr<T>
+    // 因为adaptor.getPtr() 已经是不透明指针!llvm.ptr，不包含元素宽度信息
+    auto ptrType = dyn_cast<tt::PointerType>(op.getPtr().getType());
+    if (!isGlobalScalarPointer(ptrType))
+      return rewriter.notifyMatchFailure(op,
+                                         "expected a global scalar pointer");
+
+    // 偏移量必须是标量整数(如i32/i64), 不接受张量偏移
+    if (!isa<IntegerType>(op.getOffset().getType()))
+      return rewriter.notifyMatchFailure(op,
+                                         "expected a scalar integer offset");
+
+    // 把元素类型如(i32 / f32 / i8) 映射为LLVM类型传给GEP
+    // 让 GEP 自动按 offset * sizeof(elemType)计算字节地址
+    Type elemType = getTypeConverter()->convertType(ptrType.getPointeeType());
+    if (!elemType)
+      return failure();
+
+    rewriter.replaceOpWithNewOp<LLVM::GEPOp>(op, adaptor.getPtr().getType(),
+                                             elemType, adaptor.getPtr(),
+                                             ValueRange{adaptor.getOffset()});
+
+    return success();
+  }
+};
+
+// 标量LoadLowering(同时支持多类型、无mask与带mask/other)
 struct LoadLowering : OpConversionPattern<tt::LoadOp> {
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
-    matchAndRewrite(tt::LoadOp op, OpAdaptor adaptor, 
-                    ConversionPatternRewriter &rewriter) const override {
-    if(!isGlobalI32Pointer(op.getPtr().getType()))
+  matchAndRewrite(tt::LoadOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!isGlobalScalarPointer(op.getPtr().getType()))
       return rewriter.notifyMatchFailure(op, "expected a global scalar i32 pointer");
-    if(op.getMask() || op.getOther() || op.getCachePolicy() || op.getIsVolatile()) 
+    if (op.getCachePolicy() || op.getIsVolatile())
       return rewriter.notifyMatchFailure(op, "unsupported Coral scalar load options");
-    
-    // 用转换后的不透明指针读取i32. 地址只保证1字节对齐。
-    rewriter.replaceOpWithNewOp<LLVM::LoadOp>(
-      op, op.getResult().getType(), adaptor.getPtr(), /*aligment*/1
-    );
+
+    Type resultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (!resultType)
+      return failure();
+
+    // 路径A: 无mask,直接转llvm.load
+    if (!op.getMask()) {
+      rewriter.replaceOpWithNewOp<LLVM::LoadOp>(
+          op, resultType, adaptor.getPtr(), /*aligment=*/1);
+      return success();
+    }
+
+    // 路径B: 带mask, 必须把llvm.load放进scf.if的then分支保护起来
+    // 绝不能"先无条件load再用select选other",否则mask=0时会解引用非法地址导致崩溃
+    Location loc = op.getLoc();
+    Value mask = adaptor.getMask();
+    Value fallback = adaptor.getOther();
+
+    auto ifOp = scf::IfOp::create(rewriter, loc, TypeRange{resultType}, mask,
+                                  /*withElseRegion=*/true);
+    {
+      // then分支： 只有mask为真时才真正访问内存
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+      Value loaded = LLVM::LoadOp::create(rewriter, loc, resultType,
+                                          adaptor.getPtr(), /*alignment=*/1);
+      scf::YieldOp::create(rewriter, loc, ValueRange{loaded});
+    }
+    {
+      // else 分支： 不碰内存，直接产出other
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+      if (!fallback)
+        fallback = LLVM::ZeroOp::create(rewriter, loc, resultType);
+      scf::YieldOp::create(rewriter, loc, ValueRange{fallback});
+    }
+
+    // 用scf.if的结果替换原tt.load；
+    // 同轮的SCFToControlFlow会把scf.if继续降成llvm.cond_br
+    rewriter.replaceOp(op, ifOp.getResults());
     return success();
   }
 };
 
-
-// 无掩码标量i32写(tt.store -> llvm.store)
+// 无掩码标量i32写(tt.store -> llvm.store), 同时支持多类型，无mask和带mask
 struct StoreLowering : OpConversionPattern<tt::StoreOp> {
   using OpConversionPattern::OpConversionPattern;
 
-  LogicalResult 
+  LogicalResult
   matchAndRewrite(tt::StoreOp op, OpAdaptor adaptor,
-                    ConversionPatternRewriter &rewriter) const override {
-    if(!isGlobalI32Pointer(op.getPtr().getType()))
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!isGlobalScalarPointer(op.getPtr().getType()))
       return rewriter.notifyMatchFailure(op, "expected a global scalar i32 pointer");
-    if(op.getMask() || op.getCachePolicy() || op.getIgnoreCta())
+    if (op.getCachePolicy() || op.getIgnoreCta())
       return rewriter.notifyMatchFailure(op, "unsupported Coral scalar store options");
-    
-    // adaptor.getValue()/adaptro.getPtr() 已经自动重映射为转换后的LLVM SSA的值 
-    // store接到改写后的load结果
-    rewriter.replaceOpWithNewOp<LLVM::StoreOp>(
-      op, adaptor.getValue(), adaptor.getPtr(), /*alignment=*/1
-    );
+
+    // 路径A: 无mask, 完全沿用2.2的直接llvm.store
+    if (!op.getMask()) {
+      rewriter.replaceOpWithNewOp<LLVM::StoreOp>(
+          op, adaptor.getValue(), adaptor.getPtr(), /*alignment*/ 1);
+      return success();
+    }
+
+    // 路径B : 带mask, 只在真分支执行llvm.store(无返回值、 无需else分支)
+    Location loc = op.getLoc();
+    // 只创建then block 先注册父if,再插入子操作，最后显示添加yield
+    auto ifOp = scf::IfOp::create(rewriter, loc, TypeRange{}, adaptor.getMask(),
+              /*addThenBlock=*/true, /*withElseRegion=*/false);
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      // 无结果 scf.if 默认自带空的scf.yield, 把strore插在它前面即可
+      rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+      LLVM::StoreOp::create(rewriter, loc, adaptor.getValue(), adaptor.getPtr(),
+                            /*alignment=*/1);
+      scf::YieldOp::create(rewriter, loc);
+    }
+
+    rewriter.eraseOp(op);
     return success();
   }
 };
+
+// 检查某个Op的全部输入与输出类型是否都在本阶段支持的纯标量范围内
+bool hasOnlySupportedScalarTypes(Operation *op) {
+  auto isLegalType = [](Type t) {
+    return isSupportedScalarType(t) || isGlobalScalarPointer(t) || t.isIndex();
+  };
+
+  return llvm::all_of(op->getOperandTypes(), isLegalType) &&
+         llvm::all_of(op->getResultTypes(), isLegalType);
+}
+
+// 预检整份module的arith与math操作：
+// - arith: 放宽到全部标量算术/比较/选择/转换，
+// 任要求addi无溢出标志(保留回绕语义)；
+// - math : 只开放么能直接降成LLVM intrinsic / RV32F 硬件指令(如fsqrt.s)的操作，
+LogicalResult verifyScalarArithmeticAndMath(ModuleOp module) {
+  WalkResult walk = module.walk([](Operation *op) {
+    StringRef dialect = op->getName().getDialectNamespace();
+
+    if (dialect == arith::ArithDialect::getDialectNamespace()) {
+      if (!hasOnlySupportedScalarTypes(op)) {
+        op->emitOpError("Coral scalar pass only supports i1/i8/i16/i32/i64/f32 "
+                        "scalar arith ops");
+        return WalkResult::interrupt();
+      }
+      if (auto add = dyn_cast<arith::AddIOp>(op)) {
+        if (add.getOverflowFlags() != arith::IntegerOverflowFlags::none) {
+          op->emitOpError(
+              "Coral scalar addi requires wrap-around (no nsw/nuw flags)");
+          return WalkResult::interrupt();
+        }
+      }
+      return WalkResult::advance();
+    }
+
+    if (dialect == math::MathDialect::getDialectNamespace()) {
+      if (!hasOnlySupportedScalarTypes(op)) {
+        op->emitOpError("Coral scalar math only supports scalar types");
+        return WalkResult::interrupt();
+      }
+      bool isHardwareDirect = isa<math::AbsIOp, math::AbsIOp, math::SqrtOp,
+                                  math::CopySignOp, math::FmaOp>(op);
+      if (!isHardwareDirect) {
+        op->emitOpError("transcendental math op requires device math library");
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    }
+    return WalkResult::advance();
+  });
+  return walk.wasInterrupted() ? failure() : success();
+}
 
 // ttir 算术转换为标准的llvm ir
 struct ConvertTritonCoralToLLVM
@@ -120,63 +275,43 @@ struct ConvertTritonCoralToLLVM
     MLIRContext &context = getContext();
     ModuleOp module = getOperation();
 
-    // 上游ArithToLLVM 认识减法
-    // 标准转换库认识减法、浮点和额外类型， 只开放标量i32常量和无溢出承诺的加法
-    // 先约束本节开放的Arith子集，再交给标准转换库
-    WalkResult arithmetic = module.walk([](Operation *op) {
-      if(op->getName().getDialectNamespace() != 
-          arith::ArithDialect::getDialectNamespace())
-        return WalkResult::advance();
-
-      // 允许标量i32常量(如DELTA=7 内联后生成的arith.constant 7: i32)
-      if(auto constant = dyn_cast<arith::ConstantOp>(op)) {
-        if(constant.getType().isInteger(32))
-          return WalkResult::advance();
-      }
-
-      // 允许普通i32加法(保留32位补码回绕语义，要求溢出标志位none，不含nsw/num)
-      if(auto add = dyn_cast<arith::AddIOp>(op)) {
-        if(add.getType().isInteger(32) && 
-           add.getOverflowFlags() == arith::IntegerOverflowFlags::none) 
-          return WalkResult::advance();
-      }
-
-      // 遇到未开放的arith操作：
-      // 检查：必须返回WalkResult::interrupt() (不能写advance()!)
-      // 否则外层arithmetic.wasInterrupted() 永远位false, 非法算子不会被拦截
-      op->emitOpError("Coral scalar arithmetic support i32 constant and unflagged addi");
-      return WalkResult::interrupt();
-    });
-    if(arithmetic.wasInterrupted()) {
+    // 标量范围预检
+    if (failed(verifyScalarArithmeticAndMath(module))) {
       signalPassFailure();
       return;
     }
 
-    // 配置RV32 DataLayout与类型转换器
+    // 绑定RV32 DataLayout 并强制index位宽为32位
+    // 防止循环计数或步长被MLIR默认降成64位i64
     LowerToLLVMOptions options(&context);
     options.dataLayout = llvm::DataLayout(coralDataLayout);
+    options.overrideIndexBitwidth(32);
     LLVMTypeConverter converter(&context, options);
 
-    // This stage lowers global i32 pointers to opaque LLVM pointers
-    // in address space zero.
+    // 全局受支持标量指针统一降成不透明!llvm.ptr
     converter.addConversion([](tt::PointerType type) -> std::optional<Type> {
-      if (type.getAddressSpace() != tt::PtrAddrSpace::Global ||
-          !type.getPointeeType().isInteger(32))
+      if (!isGlobalScalarPointer(type))
         return std::nullopt;
       return LLVM::LLVMPointerType::get(type.getContext());
     });
 
+    // 把全部方言标位非法：tt\arith\math\scf\cf\ub必须全部降成llvm方言
     LLVMConversionTarget target(context);
     target.addLegalOp<ModuleOp>();
+    target.addIllegalDialect<tt::TritonDialect, arith::ArithDialect,
+                             math::MathDialect, scf::SCFDialect,
+                             cf::ControlFlowDialect, ub::UBDialect>();
 
-    // Full conversion reports any TTIR op that lacks a lowering pattern.
-    
-    target.addIllegalDialect<tt::TritonDialect>();
+    // 注册全部标量与控制流转换Pattern
     RewritePatternSet patterns(&context);
-    patterns.add<FuncLowering, ReturnLowering, LoadLowering, StoreLowering>(converter, &context);
-    target.addIllegalDialect<arith::ArithDialect>();
-    // 注册已有Atirth pattern, 将通过检查的常量和加法改写为LLVM操作
+    patterns.add<FuncLowering, ReturnLowering, AddPtrLowering, LoadLowering,
+                 StoreLowering>(converter, &context);
     arith::populateArithToLLVMConversionPatterns(converter, patterns);
+    populateMathToLLVMConversionPatterns(converter, patterns);
+    populateSCFToControlFlowConversionPatterns(patterns);
+    cf::populateControlFlowToLLVMConversionPatterns(converter, patterns);
+    // 处理Triton动态循环前端产生的ub.poison(降成llvm.mlir.poison)
+    ub::populateUBToLLVMConversionPatterns(converter, patterns);
 
     if (failed(applyFullConversion(module, target, std::move(patterns)))) {
       signalPassFailure();
