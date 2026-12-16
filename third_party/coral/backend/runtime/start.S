@@ -23,7 +23,7 @@ _start:
 
   /* 跳转c语言入口包装函数 */
   call kernel_entry
-
+  .word 0x08000073
 1:
   /* kernel_entry 返回后进入WFI(Wait For Interrupt)停核状态，死循环兜底
    * 控制核通过“完成字 == 1 且核处于WFI” 来判断本次任务结束 */
