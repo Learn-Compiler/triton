@@ -16,6 +16,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/IR/DataLayout.h"
 
@@ -268,6 +269,79 @@ LogicalResult verifyScalarArithmeticAndMath(ModuleOp module) {
   return walk.wasInterrupted() ? failure() : success();
 }
 
+// 前置步骤： 在执行Dialect Conversion之前，为每个公开void kernel的末尾追加
+// 一个隐藏的ABI context参数(类型先写!tt.ptr<i32>, 后续LLVMTypeConverter会自动转成!llvm.ptr)
+// 好处：
+// 1. 与entry_codegen.py(with_context=True)传入的最后一个参数`const NckernelArgs *arg` 严格对齐
+// 2. 彻底避免ContextFieldLowering 与 FuncLowering之间遍历顺序竞态
+LogicalResult appendAbiContextArgument(ModuleOp module) {
+  MLIRContext *ctx = module.getContext();
+  auto ctxPtrTy = tt::PointerType::get(IntegerType::get(ctx, 32), tt::PtrAddrSpace::Global);
+  for(tt::FuncOp func : module.getOps<tt::FuncOp>()) {
+    if(!func.isPublic() || func.isExternal() || !func.getResultTypes().empty())
+      continue;
+    if(failed(func.insertArgument(func.getNumArguments(), ctxPtrTy,
+              DictionaryAttr{}, func.getLoc())))
+      return failure();
+  }
+  return success();
+}
+
+// 把tt.get_program_id(firstWord=2)和tt.get_num_programs(firstWord=5)
+// 映射为从隐藏ABI context指针按32字偏移读取的llvm.load
+// 
+// 偏移对照(见1.2节NcKernelArgs 结构体)：
+// word 0 (byte 0): abi
+// word 1 (byte 4): size
+// word 2..4(byte 8..16): program_id[0..2] --> firstWord = 2
+// word 5..7(byte 20..28): grid[0..2]      --> firstWord = 5
+template <typename Op, int firstWord>
+struct ContextFieldLowering : OpConversionPattern<Op> {
+  using OpConversionPattern<Op>::OpConversionPattern;
+  using typename OpConversionPattern<Op>::OpAdaptor;
+
+  LogicalResult 
+  matchAndRewrite(Op op, OpAdaptor, 
+                  ConversionPatternRewriter &rewriter) const override {
+    // 使用FunctionOpInterface向上查找外层函数：
+    // 1) 即使tl.program_id() 写在if/for循环内部也能正确找到函数;
+    // 2) 同时兼容尚未转换的tt.func和已转换的llvm.func
+    auto func = op->template getParentOfType<FunctionOpInterface>();
+    if(!func || func.getFunctionBody().empty())
+      return rewriter.notifyMatchFailure(op, "expected op inside a function");
+
+    Block &entryBlock = func.getFunctionBody().front();
+    if(entryBlock.getNumArguments() == 0)
+      return rewriter.notifyMatchFailure(op, "missing ABI context argument");
+    Value context = entryBlock.getArguments().back();
+
+    // 校验坐标轴： Triton逻辑Grid仅包含x(0), y(1), z(2)
+    const int axis = static_cast<int>(op.getAxis());
+    if(axis < 0 || axis > 2)
+      return rewriter.notifyMatchFailure(op, "expected axis in [0, 2]");
+    
+    auto i32 = rewriter.getI32Type();
+    auto llvmPtrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
+
+    // 若外层tt.func尚未FuncLowering改写，context乃是!tt.ptr<i32>;
+    // 通过标准TypeConverter::materializeTargetConversion桥接为!llvm.ptr
+    // Dialect Conversion 结束时会自动消解临时类型转换
+    if(!isa<LLVM::LLVMPointerType>(context.getType())) {
+      context = this->getTypeConverter()->materializeTargetConversion(
+        rewriter, op.getLoc(), llvmPtrTy, context);
+      if(!context)
+        return failure();
+    }
+
+    // 生辰llvm.getelementptr %ctx[firstWord + axis] (按i32步长自动乘4字节)，
+    // 再按4字节对齐读取对应的uint32_t 字段(NckernelArgs保证4字节对齐)
+    auto addr = LLVM::GEPOp::create(rewriter, op.getLoc(), llvmPtrTy, i32, context,
+                                    ArrayRef<LLVM::GEPArg>{firstWord + axis});
+    rewriter.replaceOpWithNewOp<LLVM::LoadOp>(op, i32, addr.getResult(), /*alignment*/4);
+    return success();
+  }
+};
+
 // ttir 算术转换为标准的llvm ir
 struct ConvertTritonCoralToLLVM
     : impl::ConvertTritonCoralToLLVMBase<ConvertTritonCoralToLLVM> {
@@ -277,6 +351,12 @@ struct ConvertTritonCoralToLLVM
 
     // 标量范围预检
     if (failed(verifyScalarArithmeticAndMath(module))) {
+      signalPassFailure();
+      return;
+    }
+
+    // 为所有公开kernel追加隐藏ABI context指针参数
+    if (failed(appendAbiContextArgument(module))) {
       signalPassFailure();
       return;
     }
@@ -306,6 +386,9 @@ struct ConvertTritonCoralToLLVM
     RewritePatternSet patterns(&context);
     patterns.add<FuncLowering, ReturnLowering, AddPtrLowering, LoadLowering,
                  StoreLowering>(converter, &context);
+    // 注册逻辑坐标与Grid尺寸降级规则
+    patterns.add<ContextFieldLowering<tt::GetProgramIdOp, 2>,
+                 ContextFieldLowering<tt::GetNumProgramsOp, 5>>(converter, &context);
     arith::populateArithToLLVMConversionPatterns(converter, patterns);
     populateMathToLLVMConversionPatterns(converter, patterns);
     populateSCFToControlFlowConversionPatterns(patterns);

@@ -178,7 +178,8 @@ class CoralBackend(BaseBackend):
 
       entry_src = work / "entry.c"
       entry_src.write_text(
-          emit_entry(name, kinds, version=2, with_context=False),
+          # 改为 True 让 entry.c 把 args 作为最后一个参数传给 kernel
+          emit_entry(name, kinds, version=2, with_context=True),
           encoding="utf-8",
       )
       run(clang, *target, "-O2", "-ffreestanding", "-fno-stack-protector",
