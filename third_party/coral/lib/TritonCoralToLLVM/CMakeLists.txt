@@ -1,5 +1,6 @@
 add_triton_library(TritonCoralToLLVM
   TritonCoralToLLVM.cpp
+  BlockLowering.cpp      # 1D Block -> scf.for标量化前置改写
 
   DEPENDS
   TritonCoralConversionPassIncGen

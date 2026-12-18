@@ -20,6 +20,8 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/IR/DataLayout.h"
 
+#include "TritonCoralToLLVM/BlockLowering.h"
+
 #include <optional>
 #include <utility>
 
@@ -348,6 +350,12 @@ struct ConvertTritonCoralToLLVM
   void runOnOperation() override {
     MLIRContext &context = getContext();
     ModuleOp module = getOperation();
+
+    // 先将张量运算展开
+    if (failed(scalarize1DBlocks(module))) {
+      signalPassFailure();
+      return;
+    }
 
     // 标量范围预检
     if (failed(verifyScalarArithmeticAndMath(module))) {
