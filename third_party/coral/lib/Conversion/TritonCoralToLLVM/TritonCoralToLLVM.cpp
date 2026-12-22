@@ -88,11 +88,17 @@ struct ScalarBitcastLowering : OpConversionPattern<tt::BitcastOp> {
   LogicalResult
   matchAndRewrite(tt::BitcastOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!isa<tt::PointerType>(op.getSrc().getType()) ||
-        !isa<tt::PointerType>(op.getResult().getType()))
-      return rewriter.notifyMatchFailure(op, "only pointer bitcast supported");
-    rewriter.replaceOp(op, adaptor.getSrc());
-    return success();
+    Type srcTy = op.getSrc().getType(), dstTy = op.getResult().getType();
+    if (isa<tt::PointerType>(srcTy) && isa<tt::PointerType>(dstTy)) {
+      rewriter.replaceOp(op, adaptor.getSrc());
+      return success();
+    }
+    if (srcTy.isIntOrFloat() && dstTy.isIntOrFloat() &&
+        srcTy.getIntOrFloatBitWidth() == dstTy.getIntOrFloatBitWidth()) {
+      rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(op, dstTy, adaptor.getSrc());
+      return success();
+    }
+    return rewriter.notifyMatchFailure(op, "unsupported bitcast type pair");
   }
 };
 
@@ -348,10 +354,16 @@ LogicalResult verifyScalarArithmeticAndMath(ModuleOp module) {
         return WalkResult::interrupt();
       }
       bool isSupportedMath = isa<math::AbsIOp, math::AbsFOp, math::SqrtOp,
-                                 math::RsqrtOp, math::CopySignOp, math::FmaOp,
-                                 math::ExpOp, math::Exp2Op, math::LogOp, math::Log2Op,
-                                 math::TanhOp, math::ErfOp, math::SinOp, math::CosOp,
-                                 math::FloorOp, math::CeilOp>(op);
+                                 math::RsqrtOp, math::CbrtOp, math::PowFOp,
+                                 math::CopySignOp, math::FmaOp,
+                                 math::ExpOp, math::Exp2Op, math::ExpM1Op,
+                                 math::LogOp, math::Log2Op, math::Log10Op, math::Log1pOp,
+                                 math::TanhOp, math::SinhOp, math::CoshOp,
+                                 math::ErfOp, math::ErfcOp,
+                                 math::SinOp, math::CosOp, math::TanOp,
+                                 math::AsinOp, math::AcosOp, math::AtanOp, math::Atan2Op,
+                                 math::AsinhOp, math::AcoshOp, math::AtanhOp,
+                                 math::FloorOp, math::CeilOp, math::TruncOp, math::RoundOp>(op);
       if (!isSupportedMath) {
         op->emitOpError("unsupported math op in Coral libm lowering");
         return WalkResult::interrupt();
@@ -515,6 +527,24 @@ struct ConvertTritonCoralToLLVM
     patterns.add<MathToCoralLibmLowering<math::RsqrtOp>>(converter, &context, "__coral_rsqrt_f32");
     patterns.add<MathToCoralLibmLowering<math::FloorOp>>(converter, &context, "floorf");
     patterns.add<MathToCoralLibmLowering<math::CeilOp>>(converter, &context, "ceilf");
+    patterns.add<MathToCoralLibmLowering<math::ExpM1Op>>(converter, &context, "expm1f");
+    patterns.add<MathToCoralLibmLowering<math::Log10Op>>(converter, &context, "log10f");
+    patterns.add<MathToCoralLibmLowering<math::Log1pOp>>(converter, &context, "log1pf");
+    patterns.add<MathToCoralLibmLowering<math::SinhOp>>(converter, &context, "sinhf");
+    patterns.add<MathToCoralLibmLowering<math::CoshOp>>(converter, &context, "coshf");
+    patterns.add<MathToCoralLibmLowering<math::ErfcOp>>(converter, &context, "erfcf");
+    patterns.add<MathToCoralLibmLowering<math::TanOp>>(converter, &context, "tanf");
+    patterns.add<MathToCoralLibmLowering<math::AsinOp>>(converter, &context, "asinf");
+    patterns.add<MathToCoralLibmLowering<math::AcosOp>>(converter, &context, "acosf");
+    patterns.add<MathToCoralLibmLowering<math::AtanOp>>(converter, &context, "atanf");
+    patterns.add<MathToCoralLibmLowering<math::Atan2Op>>(converter, &context, "atan2f");
+    patterns.add<MathToCoralLibmLowering<math::AsinhOp>>(converter, &context, "asinhf");
+    patterns.add<MathToCoralLibmLowering<math::AcoshOp>>(converter, &context, "acoshf");
+    patterns.add<MathToCoralLibmLowering<math::AtanhOp>>(converter, &context, "atanhf");
+    patterns.add<MathToCoralLibmLowering<math::CbrtOp>>(converter, &context, "cbrtf");
+    patterns.add<MathToCoralLibmLowering<math::PowFOp>>(converter, &context, "powf");
+    patterns.add<MathToCoralLibmLowering<math::TruncOp>>(converter, &context, "truncf");
+    patterns.add<MathToCoralLibmLowering<math::RoundOp>>(converter, &context, "roundf");
     arith::populateArithToLLVMConversionPatterns(converter, patterns);
     populateMathToLLVMConversionPatterns(converter, patterns);
     populateSCFToControlFlowConversionPatterns(patterns);

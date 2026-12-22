@@ -23,7 +23,7 @@ _RUNTIME_FILES = ("start.S", "task_abi.h", "link.ld", "entry.c.in")
 
 _CORAL_TARGET = "--target=riscv32-unknown-elf"
 _CORAL_FLAGS = ("-march=rv32imf_zicsr_zve32f_zvl128b", "-mabi=ilp32", "-mno-relax")
-_RUNTIME_EXTRA_SRCS = ("collectives.c", "coral_libm.c", "freestanding_mem.c")
+_RUNTIME_EXTRA_SRCS = ("collectives.c", "coral_libm.c", "freestanding_mem.c", "softfp_builtins.c")
 
 
 def _aot_opt() -> str:
@@ -195,7 +195,7 @@ class CoralBackend(BaseBackend):
       extra_objs = []
       for src_name in _RUNTIME_EXTRA_SRCS:
         obj = work / f"{Path(src_name).stem}.o"
-        run(clang, *target, "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-builtin", "-msmall-data-limit=0",
+        run(clang, *target, "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-builtin", "-ffunction-sections", "-msmall-data-limit=0",
             "-I", str(_RUNTIME), "-c", str(_RUNTIME / src_name), "-o", str(obj))
         extra_objs.append(str(obj))
       run(linker, "-m", "elf32lriscv", "-static", "--no-relax", "--no-undefined", "--gc-sections",
