@@ -22,7 +22,18 @@ constexpr int64_t kRvvLanes = 4; // VLEN=128, SEW=32, LMUL=1 -> 4 lanes
 constexpr int64_t kMaxBlock = 1024;
 
 // Match contiguous pointer expression: tt.addptr(tt.splat(basePtr), idxVec)
-static bool matchContiguousPtr(Value ptrTensor, Value &outBase, Value &outIdx) {
+static bool matchContiguousPtr(Value ptrTensor, Value &outBase, Value &outIdx,
+                               Type *outElemTy = nullptr) {
+  Type forcedElemTy;
+  while (auto bc = ptrTensor.getDefiningOp<tt::BitcastOp>()) {
+    if (!forcedElemTy) {
+      auto rt = dyn_cast<RankedTensorType>(bc.getResult().getType());
+      auto pt = rt ? dyn_cast<tt::PointerType>(rt.getElementType()) : tt::PointerType();
+      if (pt)
+        forcedElemTy = pt.getPointeeType();
+    }
+    ptrTensor = bc.getSrc();
+  }
   auto addPtr = ptrTensor.getDefiningOp<tt::AddPtrOp>();
   if (!addPtr)
     return false;
@@ -32,11 +43,13 @@ static bool matchContiguousPtr(Value ptrTensor, Value &outBase, Value &outIdx) {
   auto ptrTy = dyn_cast<tt::PointerType>(splat.getSrc().getType());
   if (!ptrTy || ptrTy.getAddressSpace() != tt::PtrAddrSpace::Global)
     return false;
-  Type elemTy = ptrTy.getPointeeType();
-  if (!(elemTy.isF32() || elemTy.isSignlessInteger(32)))
+  Type elemTy = forcedElemTy ? forcedElemTy : ptrTy.getPointeeType();
+  if (!(elemTy.isF32() || elemTy.isSignlessInteger(32) || elemTy.isSignlessInteger(8)))
     return false;
   outBase = splat.getSrc();
   outIdx = addPtr.getOffset();
+  if (outElemTy)
+    *outElemTy = elemTy;
   return true;
 }
 
@@ -53,7 +66,8 @@ static bool isVectorizable1DOp(Operation *op, int64_t &blockLen) {
     if (n < kRvvLanes || n > kMaxBlock || (n % kRvvLanes) != 0)
       return false;
     Type e = rt.getElementType();
-    if (!(e.isF32() || e.isSignlessInteger(32) || e.isSignlessInteger(1) || isa<tt::PointerType>(e)))
+    if (!(e.isF32() || e.isSignlessInteger(32) || e.isSignlessInteger(8) ||
+          e.isSignlessInteger(1) || isa<tt::PointerType>(e)))
       return false;
     if (blockLen < 0)
       blockLen = n;
@@ -72,13 +86,14 @@ static bool isVectorizable1DOp(Operation *op, int64_t &blockLen) {
     Value base, idx;
     return matchContiguousPtr(store.getPtr(), base, idx);
   }
-  if (isa<tt::MakeRangeOp, tt::SplatOp, tt::AddPtrOp>(op))
+  if (isa<tt::MakeRangeOp, tt::SplatOp, tt::AddPtrOp, tt::BitcastOp>(op))
     return true;
   if (auto cst = dyn_cast<arith::ConstantOp>(op)) {
     auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
     return dense && dense.isSplat();
   }
   return isa<arith::AddIOp, arith::SubIOp, arith::MulIOp,
+             arith::AndIOp, arith::OrIOp, arith::XOrIOp,
              arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
              arith::CmpIOp, arith::CmpFOp, arith::SelectOp>(op);
 }
@@ -111,6 +126,12 @@ static bool vectorizeFunc(tt::FuncOp func) {
   }
   if (tensorOps.empty())
     return false;
+  for (Operation *op : tensorOps) {
+    for (Operation *user : op->getUsers()) {
+      if (user->getBlock() != &entry)
+        return false;
+    }
+  }
 
   // Verify every offset index vector comes strictly from linear step-1 expression:
   // either `make_range(start, end)` or `splat(baseScalar) + make_range(start, end)`.
@@ -207,13 +228,13 @@ static bool vectorizeFunc(tt::FuncOp func) {
           b, l, vt, DenseElementsAttr::get(vt, scalarAttr));
       continue;
     }
-    if (isa<tt::AddPtrOp>(op)) {
+    if (isa<tt::AddPtrOp, tt::BitcastOp>(op)) {
       continue; // handled directly inside LoadOp / StoreOp via unit-stride scalar GEP
     }
-    auto makeLanePtr = [&](Value ptrTensor) -> Value {
+    auto makeLanePtr = [&](Value ptrTensor, Type &elemTyOut) -> Value {
       Value base, idx, bs;
       int64_t sc = 0;
-      matchContiguousPtr(ptrTensor, base, idx);
+      matchContiguousPtr(ptrTensor, base, idx, &elemTyOut);
       isUnitStrideIdx(idx, bs, sc);
       Value scalarOff = iv;
       if (sc != 0) {
@@ -222,11 +243,18 @@ static bool vectorizeFunc(tt::FuncOp func) {
       }
       if (bs)
         scalarOff = arith::AddIOp::create(b, l, bs, scalarOff);
-      return tt::AddPtrOp::create(b, l, base.getType(), base, scalarOff);
+      Value laneBase = base;
+      auto basePt = cast<tt::PointerType>(base.getType());
+      if (basePt.getPointeeType() != elemTyOut) {
+        auto castTy = tt::PointerType::get(elemTyOut, basePt.getAddressSpace());
+        laneBase = tt::BitcastOp::create(b, l, castTy, base);
+      }
+      return tt::AddPtrOp::create(b, l, laneBase.getType(), laneBase, scalarOff);
     };
     if (auto load = dyn_cast<tt::LoadOp>(op)) {
-      auto ptr = makeLanePtr(load.getPtr());
-      Type elemTy = cast<tt::PointerType>(ptr.getType()).getPointeeType();
+      Type elemTy;
+      auto ptr = makeLanePtr(load.getPtr(), elemTy);
+      unsigned align = elemTy.getIntOrFloatBitWidth() / 8;
       auto vt = VectorType::get({kRvvLanes}, elemTy);
       Value mask = load.getMask() ? mapVal(load.getMask()) : allTrue;
       Value passthru = load.getOther()
@@ -235,17 +263,19 @@ static bool vectorizeFunc(tt::FuncOp func) {
       auto castPtr = UnrealizedConversionCastOp::create(
           b, l, LLVM::LLVMPointerType::get(b.getContext()), ptr);
       auto mload = LLVM::MaskedLoadOp::create(
-          b, l, vt, castPtr.getResult(0), mask, passthru, /*alignment=*/4);
+          b, l, vt, castPtr.getResult(0), mask, passthru, /*alignment=*/align);
       vecMap[load.getResult()] = mload.getResult();
       continue;
     }
     if (auto store = dyn_cast<tt::StoreOp>(op)) {
-      auto ptr = makeLanePtr(store.getPtr());
+      Type elemTy;
+      auto ptr = makeLanePtr(store.getPtr(), elemTy);
+      unsigned align = elemTy.getIntOrFloatBitWidth() / 8;
       Value val = mapVal(store.getValue());
       Value mask = store.getMask() ? mapVal(store.getMask()) : allTrue;
       auto castPtr = UnrealizedConversionCastOp::create(
           b, l, LLVM::LLVMPointerType::get(b.getContext()), ptr);
-      LLVM::MaskedStoreOp::create(b, l, val, castPtr.getResult(0), mask, /*alignment=*/4);
+      LLVM::MaskedStoreOp::create(b, l, val, castPtr.getResult(0), mask, /*alignment=*/align);
       continue;
     }
     // Elementwise arith ops -> vector<4xT>

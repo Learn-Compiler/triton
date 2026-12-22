@@ -58,7 +58,8 @@ static bool isSupported1DTensorOp(Operation *op, int64_t &blockLen) {
   // - 构造/广播：tt.make_range、 tt.splat、arith.constant(dense splat)
   // - 指针与访存： tt.addptr、tt.load(含mask/other)、tt.store(含mask)
   // - 逐元素算术/比较/选择: arith常见标量兼容操作
-  if(isa<tt::MakeRangeOp, tt::SplatOp, tt::AddPtrOp, tt::LoadOp, tt::StoreOp>(op))
+  if(isa<tt::MakeRangeOp, tt::SplatOp, tt::AddPtrOp, tt::LoadOp, tt::StoreOp,
+         tt::BitcastOp, tt::MulhiUIOp>(op))
     return true;
   if(auto cst = dyn_cast<arith::ConstantOp>(op)) {
     auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
@@ -67,6 +68,9 @@ static bool isSupported1DTensorOp(Operation *op, int64_t &blockLen) {
 
   return isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
              arith::RemSIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp,
+             arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp,
+             arith::SIToFPOp, arith::UIToFPOp, arith::FPToSIOp, arith::FPToUIOp,
+             arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp,
              arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
              arith::CmpIOp, arith::CmpFOp, arith::SelectOp>(op);
   
@@ -98,6 +102,16 @@ static LogicalResult scalarizeFunc(tt::FuncOp func) {
   // 如果函数完全没有张量操作(纯标量kernel), 原样保留
   if(tensorOps.empty())
     return success();
+
+  // Fix: never erase a tensor op whose result is still used inside a nested region (e.g. scf.for).
+  for(Operation *op : tensorOps) {
+    for(Operation *user : op->getUsers()) {
+      if(user->getBlock() != &entry) {
+        return op->emitOpError("tensor value is used inside a nested region; "
+                               "loop/reduction lowering is required"), failure();
+      }
+    }
+  }
 
   // 最后一条张量操作(通常是tt.store)的位置构造有界循环：
   // scf.for %lane = 0 to BLOCK step 1 : i32 { ... }
@@ -160,6 +174,32 @@ static LogicalResult scalarizeFunc(tt::FuncOp func) {
       Value off = mapValue(adaptr.getOffset());
       auto scalarAddptr = tt::AddPtrOp::create(builder, opLoc, ptr.getType(), ptr, off);
       laneMap[adaptr.getResult()] = scalarAddptr.getResult();
+      continue;
+    }
+
+    // 4b. tt.bitcast %ptr -> 标量tt.bitcast (如 !tt.ptr<i1> -> !tt.ptr<i8>)
+    if(auto bc = dyn_cast<tt::BitcastOp>(op)) {
+      Value src = mapValue(bc.getSrc());
+      Type resTy = bc.getResult().getType();
+      if(auto rt = dyn_cast<RankedTensorType>(resTy))
+        resTy = rt.getElementType();
+      auto scalarBc = tt::BitcastOp::create(builder, opLoc, resTy, src);
+      laneMap[bc.getResult()] = scalarBc.getResult();
+      continue;
+    }
+
+    // 4c. tt.mulhiui %a, %b -> i64 无符号乘积高 32 位 (Philox RNG / 04-low-memory-dropout)
+    if(auto mhi = dyn_cast<tt::MulhiUIOp>(op)) {
+      Value a = mapValue(mhi.getX());
+      Value b = mapValue(mhi.getY());
+      Type i64 = builder.getI64Type();
+      Value ea = arith::ExtUIOp::create(builder, opLoc, i64, a);
+      Value eb = arith::ExtUIOp::create(builder, opLoc, i64, b);
+      Value prod = arith::MulIOp::create(builder, opLoc, ea, eb);
+      Value shift = arith::ConstantIntOp::create(builder, opLoc, i64, 32);
+      Value hi = arith::ShRUIOp::create(builder, opLoc, prod, shift);
+      Value res = arith::TruncIOp::create(builder, opLoc, i32, hi);
+      laneMap[mhi.getResult()] = res;
       continue;
     }
 

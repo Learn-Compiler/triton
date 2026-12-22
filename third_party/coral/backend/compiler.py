@@ -57,6 +57,7 @@ class CoralOptions:
   abi_version: int = 0
   enable_fp_fusion: bool = False
   extern_libs: tuple = ()
+  allowed_dot_input_precisions: tuple = ("ieee",)
   launch_cooperative_grid: bool = False
   instrumentation_mode: str = ""
   fpsan_homomorphic_casts: bool = False

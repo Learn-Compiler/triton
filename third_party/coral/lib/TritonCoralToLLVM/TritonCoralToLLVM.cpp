@@ -81,6 +81,21 @@ struct FuncLowering : OpConversionPattern<tt::FuncOp> {
 
 // 将空返回 tt.return 降级位 llvm.return
 // Ch06: 消解 BlockRvvLowering 产生的 !tt.ptr -> !llvm.ptr 临时类型桥接
+// Ch08/04-dropout: 标量指针 tt.bitcast 在不透明 !llvm.ptr 下为零开销透传
+struct ScalarBitcastLowering : OpConversionPattern<tt::BitcastOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(tt::BitcastOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!isa<tt::PointerType>(op.getSrc().getType()) ||
+        !isa<tt::PointerType>(op.getResult().getType()))
+      return rewriter.notifyMatchFailure(op, "only pointer bitcast supported");
+    rewriter.replaceOp(op, adaptor.getSrc());
+    return success();
+  }
+};
+
 struct BridgeCastLowering : OpConversionPattern<UnrealizedConversionCastOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -429,7 +444,7 @@ struct ConvertTritonCoralToLLVM
     // 注册全部标量与控制流转换Pattern
     RewritePatternSet patterns(&context);
     patterns.add<FuncLowering, ReturnLowering, AddPtrLowering, LoadLowering,
-                 StoreLowering, BridgeCastLowering>(converter, &context);
+                 StoreLowering, ScalarBitcastLowering, BridgeCastLowering>(converter, &context);
     // 注册逻辑坐标与Grid尺寸降级规则
     patterns.add<ContextFieldLowering<tt::GetProgramIdOp, 2>,
                  ContextFieldLowering<tt::GetNumProgramsOp, 5>>(converter, &context);
