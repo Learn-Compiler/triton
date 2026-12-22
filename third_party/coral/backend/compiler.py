@@ -23,7 +23,7 @@ _RUNTIME_FILES = ("start.S", "task_abi.h", "link.ld", "entry.c.in")
 
 _CORAL_TARGET = "--target=riscv32-unknown-elf"
 _CORAL_FLAGS = ("-march=rv32imf_zicsr_zve32f_zvl128b", "-mabi=ilp32", "-mno-relax")
-_RUNTIME_EXTRA_SRCS = ("collectives.c",)
+_RUNTIME_EXTRA_SRCS = ("collectives.c", "coral_libm.c", "freestanding_mem.c")
 
 
 def _aot_opt() -> str:
@@ -85,10 +85,10 @@ class CoralBackend(BaseBackend):
     digest = hashlib.sha256(
         repr((self.target, _CORAL_TARGET, _CORAL_FLAGS, _aot_opt(), os.environ.get("CORAL_ENABLE_RVV", "0"))).encode()
     )
-    for name in _RUNTIME_FILES:
+    for name in (*_RUNTIME_FILES, *_RUNTIME_EXTRA_SRCS):
       digest.update(name.encode())
       digest.update(hashlib.sha256((_RUNTIME / name).read_bytes()).digest())
-    for py_name in ("entry_codegen.py", "runtime_abi.py", "abi.py"):
+    for py_name in ("entry_codegen.py", "runtime_abi.py", "abi.py", "libdevice.py"):
       digest.update(py_name.encode())
       digest.update(hashlib.sha256((_BACKEND_DIR / py_name).read_bytes()).digest())
     for name in ("clang", "ld.lld"):
@@ -116,10 +116,11 @@ class CoralBackend(BaseBackend):
     )
 
   def get_codegen_implementation(self, options):
-    return {}
+    return {"min_dot_size": lambda lhs, rhs: (16, 16, 16)}
 
   def get_module_map(self) -> Dict[str, ModuleType]:
-    return {}
+    from . import libdevice
+    return {"triton.language.extra.libdevice": libdevice}
 
   @staticmethod
   def entry_source(metadata) -> str:
@@ -194,7 +195,7 @@ class CoralBackend(BaseBackend):
       extra_objs = []
       for src_name in _RUNTIME_EXTRA_SRCS:
         obj = work / f"{Path(src_name).stem}.o"
-        run(clang, *target, "-O2", "-ffreestanding", "-fno-stack-protector",
+        run(clang, *target, "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-builtin", "-msmall-data-limit=0",
             "-I", str(_RUNTIME), "-c", str(_RUNTIME / src_name), "-o", str(obj))
         extra_objs.append(str(obj))
       run(linker, "-m", "elf32lriscv", "-static", "--no-relax", "--no-undefined", "--gc-sections",

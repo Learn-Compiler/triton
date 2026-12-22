@@ -111,6 +111,54 @@ struct BridgeCastLowering : OpConversionPattern<UnrealizedConversionCastOp> {
   }
 };
 
+static LLVM::LLVMFuncOp getOrDeclareLibm(ModuleOp mod, ConversionPatternRewriter &rewriter,
+                                         StringRef sym, Type retTy, ArrayRef<Type> argTys) {
+  if (auto existing = mod.lookupSymbol<LLVM::LLVMFuncOp>(sym))
+    return existing;
+  OpBuilder::InsertionGuard g(rewriter);
+  rewriter.setInsertionPointToStart(mod.getBody());
+  auto fnTy = LLVM::LLVMFunctionType::get(retTy, argTys, /*isVarArg=*/false);
+  return LLVM::LLVMFuncOp::create(rewriter, mod.getLoc(), sym, fnTy);
+}
+
+template <typename MathOp>
+struct MathToCoralLibmLowering : OpConversionPattern<MathOp> {
+  StringRef sym;
+  MathToCoralLibmLowering(const LLVMTypeConverter &tc, MLIRContext *ctx, StringRef s)
+      : OpConversionPattern<MathOp>(tc, ctx), sym(s) {}
+  using typename OpConversionPattern<MathOp>::OpAdaptor;
+
+  LogicalResult matchAndRewrite(MathOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Type resTy = op.getType();
+    if (!resTy.isF32())
+      return rewriter.notifyMatchFailure(op, "Coral libm only supports f32");
+    auto mod = op->template getParentOfType<ModuleOp>();
+    SmallVector<Type> argTys;
+    for (Value a : adaptor.getOperands())
+      argTys.push_back(a.getType());
+    auto fn = getOrDeclareLibm(mod, rewriter, sym, resTy, argTys);
+    rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, fn, adaptor.getOperands());
+    return success();
+  }
+};
+
+struct ExternElemLowering : OpConversionPattern<tt::ExternElementwiseOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(tt::ExternElementwiseOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Type resTy = this->getTypeConverter()->convertType(op.getType());
+    auto mod = op->getParentOfType<ModuleOp>();
+    SmallVector<Type> argTys;
+    for (Value a : adaptor.getOperands())
+      argTys.push_back(a.getType());
+    auto fn = getOrDeclareLibm(mod, rewriter, op.getSymbol(), resTy, argTys);
+    rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, fn, adaptor.getOperands());
+    return success();
+  }
+};
+
 struct ReturnLowering : OpConversionPattern<tt::ReturnOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -298,10 +346,13 @@ LogicalResult verifyScalarArithmeticAndMath(ModuleOp module) {
         op->emitOpError("Coral scalar math only supports scalar types");
         return WalkResult::interrupt();
       }
-      bool isHardwareDirect = isa<math::AbsIOp, math::AbsIOp, math::SqrtOp,
-                                  math::CopySignOp, math::FmaOp>(op);
-      if (!isHardwareDirect) {
-        op->emitOpError("transcendental math op requires device math library");
+      bool isSupportedMath = isa<math::AbsIOp, math::AbsFOp, math::SqrtOp,
+                                 math::RsqrtOp, math::CopySignOp, math::FmaOp,
+                                 math::ExpOp, math::Exp2Op, math::LogOp, math::Log2Op,
+                                 math::TanhOp, math::ErfOp, math::SinOp, math::CosOp,
+                                 math::FloorOp, math::CeilOp>(op);
+      if (!isSupportedMath) {
+        op->emitOpError("unsupported math op in Coral libm lowering");
         return WalkResult::interrupt();
       }
       return WalkResult::advance();
@@ -447,7 +498,19 @@ struct ConvertTritonCoralToLLVM
                  StoreLowering, ScalarBitcastLowering, BridgeCastLowering>(converter, &context);
     // 注册逻辑坐标与Grid尺寸降级规则
     patterns.add<ContextFieldLowering<tt::GetProgramIdOp, 2>,
-                 ContextFieldLowering<tt::GetNumProgramsOp, 5>>(converter, &context);
+                 ContextFieldLowering<tt::GetNumProgramsOp, 5>,
+                 ExternElemLowering>(converter, &context);
+    patterns.add<MathToCoralLibmLowering<math::ExpOp>>(converter, &context, "expf");
+    patterns.add<MathToCoralLibmLowering<math::Exp2Op>>(converter, &context, "exp2f");
+    patterns.add<MathToCoralLibmLowering<math::LogOp>>(converter, &context, "logf");
+    patterns.add<MathToCoralLibmLowering<math::Log2Op>>(converter, &context, "log2f");
+    patterns.add<MathToCoralLibmLowering<math::TanhOp>>(converter, &context, "tanhf");
+    patterns.add<MathToCoralLibmLowering<math::ErfOp>>(converter, &context, "erff");
+    patterns.add<MathToCoralLibmLowering<math::SinOp>>(converter, &context, "sinf");
+    patterns.add<MathToCoralLibmLowering<math::CosOp>>(converter, &context, "cosf");
+    patterns.add<MathToCoralLibmLowering<math::RsqrtOp>>(converter, &context, "__coral_rsqrt_f32");
+    patterns.add<MathToCoralLibmLowering<math::FloorOp>>(converter, &context, "floorf");
+    patterns.add<MathToCoralLibmLowering<math::CeilOp>>(converter, &context, "ceilf");
     arith::populateArithToLLVMConversionPatterns(converter, patterns);
     populateMathToLLVMConversionPatterns(converter, patterns);
     populateSCFToControlFlowConversionPatterns(patterns);
