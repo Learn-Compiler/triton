@@ -28,7 +28,7 @@ _RUNTIME_EXTRA_SRCS = ("collectives.c", "coral_libm.c", "freestanding_mem.c")
 
 def _aot_opt() -> str:
   level = os.environ.get("CORAL_AOT_OPT", "2")
-  if level not in ("0", "2"):
+  if level not in ("0", "2", "s", "z"):
     raise ValueError("CORAL_AOT_OPT must be 0 or 2")
   return f"-O{level}"
 
@@ -186,7 +186,7 @@ class CoralBackend(BaseBackend):
       entry_o = work / "entry.o"
       elf = work / "kernel.elf"
 
-      run(clang, *target, _aot_opt(), "-c", str(llir), "-o", str(kernel_o))
+      run(clang, *target, _aot_opt(), "-fno-unroll-loops", "-mllvm", "-inline-threshold=0", "-c", str(llir), "-o", str(kernel_o))
       run(clang, *target, "-c", str(_RUNTIME / "start.S"), "-o", str(start_o))
       entry_src = work / "entry.c"
       entry_src.write_text(CoralBackend.entry_source(metadata), encoding="utf-8")

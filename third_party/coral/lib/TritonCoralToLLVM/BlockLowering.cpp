@@ -671,7 +671,19 @@ static LogicalResult scalarizeFunc(tt::FuncOp func) {
   if (!llvm::hasSingleElement(func.getBody()))
     return success();
 
-  // Route loop / reduction / math / extern 1D tensor kernels to structured stack-slot lowering
+  // Route 2D tile / tt.dot kernels (e.g. official 03-matrix-multiplication.py) to Dot2DLowerer
+  bool has2DTensor = false;
+  func.walk([&](Operation *op) {
+    if (isa<tt::DotOp, tt::ExpandDimsOp, tt::BroadcastOp>(op))
+      has2DTensor = true;
+    for (Type t : op->getResultTypes())
+      if (auto rt = dyn_cast<RankedTensorType>(t); rt && rt.getRank() >= 2)
+        has2DTensor = true;
+  });
+  if (has2DTensor)
+    return lower2DDotFunc(func);
+
+    // Route loop / reduction / math / extern 1D tensor kernels to structured stack-slot lowering
   if (needsStructured1DLowering(func)) {
     Structured1DLowerer lowerer(func);
     return lowerer.run();

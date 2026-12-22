@@ -104,7 +104,8 @@ struct BridgeCastLowering : OpConversionPattern<UnrealizedConversionCastOp> {
                   ConversionPatternRewriter &rewriter) const override {
     if (op.getNumOperands() != 1 || op.getNumResults() != 1)
       return failure();
-    if (adaptor.getInputs()[0].getType() != op.getResult(0).getType())
+    Type resTy = this->getTypeConverter()->convertType(op.getResult(0).getType());
+    if (adaptor.getInputs()[0].getType() != resTy)
       return failure();
     rewriter.replaceOp(op, adaptor.getInputs()[0]);
     return success();
@@ -484,9 +485,12 @@ struct ConvertTritonCoralToLLVM
     target.addLegalOp<ModuleOp>();
     target.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
         [](UnrealizedConversionCastOp op) {
-          return !(op.getNumOperands() == 1 && op.getNumResults() == 1 &&
-                   isa<tt::PointerType>(op.getOperand(0).getType()) &&
-                   isa<LLVM::LLVMPointerType>(op.getResult(0).getType()));
+          if (op.getNumOperands() != 1 || op.getNumResults() != 1)
+            return true;
+          Type a = op.getOperand(0).getType(), b = op.getResult(0).getType();
+          bool ptrBridge = (isa<tt::PointerType>(a) && isa<LLVM::LLVMPointerType>(b)) ||
+                           (isa<LLVM::LLVMPointerType>(a) && isa<tt::PointerType>(b));
+          return !ptrBridge;
         });
     target.addIllegalDialect<tt::TritonDialect, arith::ArithDialect,
                              math::MathDialect, scf::SCFDialect,

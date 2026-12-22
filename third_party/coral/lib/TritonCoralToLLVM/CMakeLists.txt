@@ -1,6 +1,7 @@
 add_triton_library(TritonCoralToLLVM
   TritonCoralToLLVM.cpp
   BlockLowering.cpp
+  Block2DDotLowering.cpp
   BlockRvvLowering.cpp
 
   DEPENDS
