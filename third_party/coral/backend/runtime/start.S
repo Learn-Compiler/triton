@@ -17,7 +17,7 @@ _start:
    * 使用通用Zicsr指令csrw 0x003, zero(与fscsr zero 机器码完全相同0x00301073)
    * 兼容开启 RVV/Zvt特征标志的组合编译
    */
-   li t0, 0x6000
+   li t0, 0x6600
    csrs mstatus, t0
    csrw 0x003, zero
 

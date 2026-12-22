@@ -1,5 +1,5 @@
 ###-----------------------------------------------------------------------------
-## Triton 编译器核心（2.5 统一 ABI v2 ELF 生成）
+## Triton 编译器核心（Ch04: 支持 ABI v2/v3 与标准 JIT 特化缓存）
 ###-----------------------------------------------------------------------------
 import hashlib
 import os
@@ -15,13 +15,15 @@ from triton._C.libtriton import coral, ir, llvm, passes
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 
 from .entry_codegen import emit_entry
+from .runtime_abi import select_abi
 
 _BACKEND_DIR = Path(__file__).resolve().parent
 _RUNTIME = _BACKEND_DIR / "runtime"
 _RUNTIME_FILES = ("start.S", "task_abi.h", "link.ld", "entry.c.in")
 
 _CORAL_TARGET = "--target=riscv32-unknown-elf"
-_CORAL_FLAGS = ("-march=rv32imf_zicsr", "-mabi=ilp32", "-mno-relax")
+_CORAL_FLAGS = ("-march=rv32imf_zicsr_zve32f_zvl128b", "-mabi=ilp32", "-mno-relax")
+_RUNTIME_EXTRA_SRCS = ("collectives.c",)
 
 
 def _aot_opt() -> str:
@@ -36,14 +38,11 @@ def _sdk_tool(name: str) -> Path:
   if root:
     sdk_root = Path(root).resolve()
   else:
-    repo_root = _BACKEND_DIR.parents[2]  # third_party/coral/backend -> triton-coral
+    repo_root = _BACKEND_DIR.parents[2]
     sdk_root = (repo_root.parent / "coralnpu-compiler/out/llvm-zvt/install").resolve()
   tool = sdk_root / "bin" / name
   if not tool.is_file() or not os.access(tool, os.X_OK):
-    raise RuntimeError(
-        f"Coral LLVM tool unavailable: {tool} "
-        "(set CORAL_LLVM_ROOT or LLVM_SYSPATH to the pinned Coral LLVM SDK)"
-    )
+    raise RuntimeError(f"Coral LLVM tool unavailable: {tool}")
   return tool
 
 
@@ -52,8 +51,15 @@ class CoralOptions:
   arch: str = "coral-rv32"
   num_warps: int = 1
   num_stages: int = 1
+  num_ctas: int = 1
   debug: bool = False
   sanitize_overflow: bool = False
+  abi_version: int = 0
+  enable_fp_fusion: bool = False
+  extern_libs: tuple = ()
+  launch_cooperative_grid: bool = False
+  instrumentation_mode: str = ""
+  fpsan_homomorphic_casts: bool = False
 
   def hash(self):
     key = "_".join([f"{k}-{v}" for k, v in self.__dict__.items()])
@@ -66,7 +72,7 @@ class CoralBackend(BaseBackend):
   def supports_target(target: GPUTarget) -> bool:
     return (
         target.backend == "coral"
-        and target.arch in ("coral-rv32", "rv32imf_zve32x")
+        and target.arch in ("coral-rv32", "rv32imf_zve32x", "rv32imf_zve32f")
         and target.warp_size == 1
     )
 
@@ -76,14 +82,14 @@ class CoralBackend(BaseBackend):
 
   def hash(self) -> str:
     digest = hashlib.sha256(
-        repr((self.target, _CORAL_TARGET, _CORAL_FLAGS, _aot_opt())).encode()
+        repr((self.target, _CORAL_TARGET, _CORAL_FLAGS, _aot_opt(), os.environ.get("CORAL_ENABLE_RVV", "0"))).encode()
     )
     for name in _RUNTIME_FILES:
       digest.update(name.encode())
       digest.update(hashlib.sha256((_RUNTIME / name).read_bytes()).digest())
-    codegen_py = _BACKEND_DIR / "entry_codegen.py"
-    digest.update(b"entry_codegen.py")
-    digest.update(hashlib.sha256(codegen_py.read_bytes()).digest())
+    for py_name in ("entry_codegen.py", "runtime_abi.py", "abi.py"):
+      digest.update(py_name.encode())
+      digest.update(hashlib.sha256((_BACKEND_DIR / py_name).read_bytes()).digest())
     for name in ("clang", "ld.lld"):
       tool = _sdk_tool(name)
       stat = tool.stat()
@@ -115,8 +121,16 @@ class CoralBackend(BaseBackend):
     return {}
 
   @staticmethod
+  def entry_source(metadata) -> str:
+    return emit_entry(
+        metadata["name"],
+        metadata["coral_arg_kinds"],
+        version=metadata["abi_version"],
+        with_context=True,
+    )
+
+  @staticmethod
   def make_ttir(mod, metadata, options):
-    """阶段 1：TTIR 优化（内联）并提取函数名与运行时参数签名。"""
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
     passes.common.add_inliner(pm)
@@ -126,34 +140,32 @@ class CoralBackend(BaseBackend):
     if entry_name:
       metadata["name"] = entry_name
       fn = mod.get_function(entry_name)
-      metadata["coral_arg_kinds"] = list(mod.get_function_signature(fn))
+      kinds = list(mod.get_function_signature(fn))
     else:
       names = re.findall(r"tt\.func\s+(?:public\s+)?@([a-zA-Z_][a-zA-Z0-9_]*)", str(mod))
       metadata["name"] = names[0] if names else "coral_kernel"
-      metadata["coral_arg_kinds"] = []
-
+      kinds = []
+    metadata["coral_arg_kinds"] = kinds
+    metadata["abi_version"] = select_abi(kinds, options.abi_version)
     metadata["num_warps"] = options.num_warps
+    metadata["shared"] = 0
+    metadata["warp_size"] = 1
     return mod
 
   @staticmethod
   def make_llir(src, metadata, options):
-    """阶段 2：将 TTIR 降级为 LLVM 方言并导出文本 LLVM IR。"""
     pm = ir.pass_manager(src.context)
     pm.enable_debug()
     coral.passes.add_to_llvmir(pm)
     pm.run(src, "coral_make_llir")
-
     context = llvm.context()
     return str(llvm.to_module(src, context))
 
   @staticmethod
   def make_elf(src, metadata, options):
-    """阶段 3：将文本 LLVM IR 编译并与动态生成的裸机入口层链接为静态 RV32 ELF。"""
     name = metadata["name"]
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
       raise ValueError(f"invalid Coral kernel symbol: {name!r}")
-
-    kinds = list(metadata.get("coral_arg_kinds", []))
     clang = str(_sdk_tool("clang"))
     linker = str(_sdk_tool("ld.lld"))
 
@@ -166,7 +178,6 @@ class CoralBackend(BaseBackend):
       work = Path(directory)
       llir = work / "kernel.ll"
       llir.write_text(src, encoding="utf-8")
-
       target = (_CORAL_TARGET, *_CORAL_FLAGS)
       kernel_o = work / "kernel.o"
       start_o = work / "start.o"
@@ -175,20 +186,19 @@ class CoralBackend(BaseBackend):
 
       run(clang, *target, _aot_opt(), "-c", str(llir), "-o", str(kernel_o))
       run(clang, *target, "-c", str(_RUNTIME / "start.S"), "-o", str(start_o))
-
       entry_src = work / "entry.c"
-      entry_src.write_text(
-          # 改为 True 让 entry.c 把 args 作为最后一个参数传给 kernel
-          emit_entry(name, kinds, version=2, with_context=True),
-          encoding="utf-8",
-      )
+      entry_src.write_text(CoralBackend.entry_source(metadata), encoding="utf-8")
       run(clang, *target, "-O2", "-ffreestanding", "-fno-stack-protector",
           "-I", str(_RUNTIME), "-c", str(entry_src), "-o", str(entry_o))
-
-      run(linker, "-m", "elf32lriscv", "-static", "--no-relax", "--no-undefined",
+      extra_objs = []
+      for src_name in _RUNTIME_EXTRA_SRCS:
+        obj = work / f"{Path(src_name).stem}.o"
+        run(clang, *target, "-O2", "-ffreestanding", "-fno-stack-protector",
+            "-I", str(_RUNTIME), "-c", str(_RUNTIME / src_name), "-o", str(obj))
+        extra_objs.append(str(obj))
+      run(linker, "-m", "elf32lriscv", "-static", "--no-relax", "--no-undefined", "--gc-sections",
           "-T", str(_RUNTIME / "link.ld"),
-          str(start_o), str(entry_o), str(kernel_o), "-o", str(elf))
-
+          str(start_o), str(entry_o), str(kernel_o), *extra_objs, "-o", str(elf))
       return elf.read_bytes()
 
   def add_stages(self, stages: dict, options: CoralOptions, language: Language) -> None:

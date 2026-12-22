@@ -22,6 +22,7 @@
 
 #include "TritonCoralToLLVM/BlockLowering.h"
 
+#include <cstdlib>
 #include <optional>
 #include <utility>
 
@@ -79,6 +80,22 @@ struct FuncLowering : OpConversionPattern<tt::FuncOp> {
 };
 
 // 将空返回 tt.return 降级位 llvm.return
+// Ch06: 消解 BlockRvvLowering 产生的 !tt.ptr -> !llvm.ptr 临时类型桥接
+struct BridgeCastLowering : OpConversionPattern<UnrealizedConversionCastOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(UnrealizedConversionCastOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (op.getNumOperands() != 1 || op.getNumResults() != 1)
+      return failure();
+    if (adaptor.getInputs()[0].getType() != op.getResult(0).getType())
+      return failure();
+    rewriter.replaceOp(op, adaptor.getInputs()[0]);
+    return success();
+  }
+};
+
 struct ReturnLowering : OpConversionPattern<tt::ReturnOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -221,7 +238,15 @@ struct StoreLowering : OpConversionPattern<tt::StoreOp> {
 
 // 检查某个Op的全部输入与输出类型是否都在本阶段支持的纯标量范围内
 bool hasOnlySupportedScalarTypes(Operation *op) {
-  auto isLegalType = [](Type t) {
+  const char *enableRvv = std::getenv("CORAL_ENABLE_RVV");
+  const bool allowRvvVec = enableRvv && enableRvv[0] == '1';
+  auto isLegalType = [allowRvvVec](Type t) {
+    if (allowRvvVec) {
+      if (auto vt = dyn_cast<VectorType>(t)) {
+        return vt.getRank() == 1 && !vt.isScalable() &&
+               isSupportedScalarType(vt.getElementType());
+      }
+    }
     return isSupportedScalarType(t) || isGlobalScalarPointer(t) || t.isIndex();
   };
 
@@ -351,7 +376,12 @@ struct ConvertTritonCoralToLLVM
     MLIRContext &context = getContext();
     ModuleOp module = getOperation();
 
-    // 先将张量运算展开
+    // Ch06: 开启 CORAL_ENABLE_RVV=1 时优先走 RVV 1.0 (vector<4xT>) 向量化，
+    // 否则沿用 Ch03.1 标量化 BlockLowering（便于同二进制对比 cycles/insns）。
+    const char *enableRvv = std::getenv("CORAL_ENABLE_RVV");
+    if (enableRvv && enableRvv[0] == '1') {
+      (void)vectorize1DBlocksRvv(module);
+    }
     if (failed(scalarize1DBlocks(module))) {
       signalPassFailure();
       return;
@@ -386,6 +416,12 @@ struct ConvertTritonCoralToLLVM
     // 把全部方言标位非法：tt\arith\math\scf\cf\ub必须全部降成llvm方言
     LLVMConversionTarget target(context);
     target.addLegalOp<ModuleOp>();
+    target.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
+        [](UnrealizedConversionCastOp op) {
+          return !(op.getNumOperands() == 1 && op.getNumResults() == 1 &&
+                   isa<tt::PointerType>(op.getOperand(0).getType()) &&
+                   isa<LLVM::LLVMPointerType>(op.getResult(0).getType()));
+        });
     target.addIllegalDialect<tt::TritonDialect, arith::ArithDialect,
                              math::MathDialect, scf::SCFDialect,
                              cf::ControlFlowDialect, ub::UBDialect>();
@@ -393,7 +429,7 @@ struct ConvertTritonCoralToLLVM
     // 注册全部标量与控制流转换Pattern
     RewritePatternSet patterns(&context);
     patterns.add<FuncLowering, ReturnLowering, AddPtrLowering, LoadLowering,
-                 StoreLowering>(converter, &context);
+                 StoreLowering, BridgeCastLowering>(converter, &context);
     // 注册逻辑坐标与Grid尺寸降级规则
     patterns.add<ContextFieldLowering<tt::GetProgramIdOp, 2>,
                  ContextFieldLowering<tt::GetNumProgramsOp, 5>>(converter, &context);
@@ -408,6 +444,18 @@ struct ConvertTritonCoralToLLVM
       signalPassFailure();
       return;
     }
+
+    // Ch06: 消解已转为相同类型 (如 !llvm.ptr -> !llvm.ptr) 的临时 UnrealizedConversionCastOp
+    SmallVector<UnrealizedConversionCastOp> deadCasts;
+    module.walk([&](UnrealizedConversionCastOp cast) {
+      if (cast.getNumOperands() == 1 && cast.getNumResults() == 1 &&
+          cast.getOperand(0).getType() == cast.getResult(0).getType()) {
+        cast.getResult(0).replaceAllUsesWith(cast.getOperand(0));
+        deadCasts.push_back(cast);
+      }
+    });
+    for (auto cast : deadCasts)
+      cast.erase();
 
     // 写回RV32 target triple 与 data layout, 供后续llvm.to_module()导出文本IR
     StringAttr triple = StringAttr::get(&context, coralTriple);
