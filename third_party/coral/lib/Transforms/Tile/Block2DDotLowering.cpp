@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "TritonCoralToLLVM/BlockLowering.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -441,7 +442,8 @@ struct Dot2DLowerer {
         continue;
       }
 
-      // 9. tt.dot(A, B, C) -> in-place 3-nested M,N,K accumulation into C's slot!
+      // 9. tt.dot(A, B, C) -> RVV 1.0 vector<4xf32> outer-product (vfmacc.vf / vle32.v / vse32.v)
+      //    when CORAL_ENABLE_RVV=1 and contiguous f32 B, C with N % 4 == 0; else scalar fallback.
       if (auto dot = dyn_cast<tt::DotOp>(op)) {
         TileView a = viewMap.lookup(dot.getA());
         TileView bv = viewMap.lookup(dot.getB());
@@ -451,35 +453,78 @@ struct Dot2DLowerer {
         TileView dst = cv.isSplat() ? makeContigView(loc, rt.getShape(), rt.getElementType()) : cv;
         if (cv.isSplat())
           copyView(b, loc, dst, cv);
+        const char *rvvEnv = std::getenv("CORAL_ENABLE_RVV");
+        bool useRvv = rvvEnv && rvvEnv[0] == '1' && rt.getElementType().isF32() &&
+                      !bv.isSplat() && bv.strides[1] == 1 && dst.strides[1] == 1 &&
+                      (N % 4 == 0);
         Value c0 = arith::ConstantIntOp::create(b, loc, i32, 0);
         Value c1 = arith::ConstantIntOp::create(b, loc, i32, 1);
         Value cm = arith::ConstantIntOp::create(b, loc, i32, M);
         Value cn = arith::ConstantIntOp::create(b, loc, i32, N);
         Value ck = arith::ConstantIntOp::create(b, loc, i32, K);
-        auto lm = scf::ForOp::create(b, loc, c0, cm, c1);
-        {
-          OpBuilder::InsertionGuard gm(b);
-          b.setInsertionPoint(lm.getBody()->getTerminator());
-          Value m = lm.getInductionVar();
-          auto ln = scf::ForOp::create(b, loc, c0, cn, c1);
+        if (useRvv) {
+          Value c4 = arith::ConstantIntOp::create(b, loc, i32, 4);
+          auto vecF32 = VectorType::get({4}, f32);
+          auto lm = scf::ForOp::create(b, loc, c0, cm, c1);
           {
-            OpBuilder::InsertionGuard gn(b);
-            b.setInsertionPoint(ln.getBody()->getTerminator());
-            Value n = ln.getInductionVar();
-            Value init = loadElem(b, loc, dst, {m, n});
-            auto lk = scf::ForOp::create(b, loc, c0, ck, c1, ValueRange{init});
+            OpBuilder::InsertionGuard gm(b);
+            b.setInsertionPoint(lm.getBody()->getTerminator());
+            Value m = lm.getInductionVar();
+            auto ln = scf::ForOp::create(b, loc, c0, cn, c4);
             {
-              OpBuilder::InsertionGuard gk(b);
-              b.setInsertionPointToEnd(lk.getBody());
-              Value k = lk.getInductionVar();
-              Value acc = lk.getRegionIterArg(0);
-              Value av = loadElem(b, loc, a, {m, k});
-              Value bval = loadElem(b, loc, bv, {k, n});
-              Value prod = arith::MulFOp::create(b, loc, av, bval);
-              Value sum = arith::AddFOp::create(b, loc, acc, prod);
-              scf::YieldOp::create(b, loc, ValueRange{sum});
+              OpBuilder::InsertionGuard gn(b);
+              b.setInsertionPoint(ln.getBody()->getTerminator());
+              Value n = ln.getInductionVar();
+              Value cFlat = computeFlat(b, loc, dst, {m, n});
+              Value cGep = LLVM::GEPOp::create(b, loc, llvmPtrTy, f32, dst.slot, ValueRange{cFlat});
+              Value init = LLVM::LoadOp::create(b, loc, vecF32, cGep, 4);
+              auto lk = scf::ForOp::create(b, loc, c0, ck, c1, ValueRange{init});
+              {
+                OpBuilder::InsertionGuard gk(b);
+                b.setInsertionPointToEnd(lk.getBody());
+                Value k = lk.getInductionVar();
+                Value acc = lk.getRegionIterArg(0);
+                Value av = loadElem(b, loc, a, {m, k});
+                // Splat scalar a[m,k] into vector<4xf32> using LLVM poison+insert+shuffle
+                Value poison = LLVM::PoisonOp::create(b, loc, vecF32);
+                Value aIns = LLVM::InsertElementOp::create(b, loc, poison, av, c0);
+                Value aSplat = LLVM::ShuffleVectorOp::create(
+                    b, loc, aIns, poison, ArrayRef<int32_t>{0, 0, 0, 0});
+                Value bFlat = computeFlat(b, loc, bv, {k, n});
+                Value bGep = LLVM::GEPOp::create(b, loc, llvmPtrTy, f32, bv.slot, ValueRange{bFlat});
+                Value bVec = LLVM::LoadOp::create(b, loc, vecF32, bGep, 4);
+                Value next = LLVM::FMAOp::create(b, loc, aSplat, bVec, acc);
+                scf::YieldOp::create(b, loc, ValueRange{next});
+              }
+              LLVM::StoreOp::create(b, loc, lk.getResult(0), cGep, 4);
             }
-            storeElem(b, loc, dst, {m, n}, lk.getResult(0));
+          }
+        } else {
+          auto lm = scf::ForOp::create(b, loc, c0, cm, c1);
+          {
+            OpBuilder::InsertionGuard gm(b);
+            b.setInsertionPoint(lm.getBody()->getTerminator());
+            Value m = lm.getInductionVar();
+            auto ln = scf::ForOp::create(b, loc, c0, cn, c1);
+            {
+              OpBuilder::InsertionGuard gn(b);
+              b.setInsertionPoint(ln.getBody()->getTerminator());
+              Value n = ln.getInductionVar();
+              Value init = loadElem(b, loc, dst, {m, n});
+              auto lk = scf::ForOp::create(b, loc, c0, ck, c1, ValueRange{init});
+              {
+                OpBuilder::InsertionGuard gk(b);
+                b.setInsertionPointToEnd(lk.getBody());
+                Value k = lk.getInductionVar();
+                Value acc = lk.getRegionIterArg(0);
+                Value av = loadElem(b, loc, a, {m, k});
+                Value bval = loadElem(b, loc, bv, {k, n});
+                Value prod = arith::MulFOp::create(b, loc, av, bval);
+                Value sum = arith::AddFOp::create(b, loc, acc, prod);
+                scf::YieldOp::create(b, loc, ValueRange{sum});
+              }
+              storeElem(b, loc, dst, {m, n}, lk.getResult(0));
+            }
           }
         }
         viewMap[dot.getResult()] = dst;

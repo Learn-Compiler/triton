@@ -34,6 +34,16 @@ class CoralUtils:
         if shared:
             raise ValueError("NC_UNSUPPORTED_SHARED")
         entry, segments = decode_elf(elf)
+        # coral_bss_guard: bump DTCM IO window past any large static .bss (e.g. 03-matmul 9 KiB)
+        dtcm_end = max(
+            (addr + max(len(data), 0) for addr, data in segments if 0x10100 <= addr < 0x17000),
+            default=DTCM_IO_BASE,
+        )
+        safe_base = max(DTCM_IO_BASE, (dtcm_end + 63) & ~63)
+        if hasattr(self, "session") and self.session is not None and self.session.free_windows:
+            lo, hi = self.session.free_windows[0]
+            if lo < safe_base < hi:
+                self.session.free_windows[0] = (safe_base, hi)
         image = (self.session, entry, segments, elf, sha256(elf).hexdigest())
         return image, image, 0, 0, 1
 
