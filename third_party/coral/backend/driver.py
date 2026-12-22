@@ -36,7 +36,7 @@ class CoralUtils:
         entry, segments = decode_elf(elf)
         # coral_bss_guard: bump DTCM IO window past any large static .bss (e.g. 03-matmul 9 KiB)
         dtcm_end = max(
-            (addr + max(len(data), 0) for addr, data in segments if 0x10100 <= addr < 0x17000),
+            (seg["address"] + seg["memsz"] for seg in segments if 0x10100 <= seg["address"] < 0x17000),
             default=DTCM_IO_BASE,
         )
         safe_base = max(DTCM_IO_BASE, (dtcm_end + 63) & ~63)
