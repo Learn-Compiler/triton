@@ -545,6 +545,7 @@ struct ConvertTritonCoralToLLVM
     patterns.add<MathToCoralLibmLowering<math::PowFOp>>(converter, &context, "powf");
     patterns.add<MathToCoralLibmLowering<math::TruncOp>>(converter, &context, "truncf");
     patterns.add<MathToCoralLibmLowering<math::RoundOp>>(converter, &context, "roundf");
+    patterns.add<MathToCoralLibmLowering<arith::RemFOp>>(converter, &context, "fmodf");
     arith::populateArithToLLVMConversionPatterns(converter, patterns);
     populateMathToLLVMConversionPatterns(converter, patterns);
     populateSCFToControlFlowConversionPatterns(patterns);

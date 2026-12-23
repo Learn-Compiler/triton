@@ -57,7 +57,8 @@ static bool isSupportedElementwiseScalarOrTensorOp(Operation *op) {
              arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp,
              arith::SIToFPOp, arith::UIToFPOp, arith::FPToSIOp, arith::FPToUIOp,
              arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp,
-             arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+             arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp, arith::RemFOp,
+             arith::DivUIOp, arith::RemUIOp,
              arith::NegFOp, arith::MaxNumFOp, arith::MinNumFOp,
              arith::MaximumFOp, arith::MinimumFOp,
              arith::CmpIOp, arith::CmpFOp, arith::SelectOp>(op);
