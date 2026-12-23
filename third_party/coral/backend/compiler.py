@@ -15,6 +15,7 @@ from triton._C.libtriton import coral, ir, llvm, passes
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 
 from .entry_codegen import emit_entry
+from .runtime_abi import select_abi
 
 _BACKEND_DIR = Path(__file__).resolve().parent
 _RUNTIME = _BACKEND_DIR / "runtime"
@@ -53,7 +54,9 @@ class CoralOptions:
   num_warps: int = 1
   num_stages: int = 1
   debug: bool = False
+  num_ctas: int = 1
   sanitize_overflow: bool = False
+  abi_version: int = 0
 
   def hash(self):
     key = "_".join([f"{k}-{v}" for k, v in self.__dict__.items()])
@@ -81,9 +84,9 @@ class CoralBackend(BaseBackend):
     for name in _RUNTIME_FILES:
       digest.update(name.encode())
       digest.update(hashlib.sha256((_RUNTIME / name).read_bytes()).digest())
-    codegen_py = _BACKEND_DIR / "entry_codegen.py"
-    digest.update(b"entry_codegen.py")
-    digest.update(hashlib.sha256(codegen_py.read_bytes()).digest())
+    for py_name in ("entry_codegen.py", "runtime_abi.py", "abi.py"):
+      digest.update(py_name.encode())
+      digest.update(hashlib.sha256((_BACKEND_DIR / py_name).read_bytes()).digest())
     for name in ("clang", "ld.lld"):
       tool = _sdk_tool(name)
       stat = tool.stat()
@@ -132,7 +135,10 @@ class CoralBackend(BaseBackend):
       metadata["name"] = names[0] if names else "coral_kernel"
       metadata["coral_arg_kinds"] = []
 
+    metadata["abi_version"] = select_abi(list(metadata["coral_arg_kinds"]), options.abi_version)
     metadata["num_warps"] = options.num_warps
+    metadata["shared"] = 0
+    metadata["warp_size"] = 1
     return mod
 
   @staticmethod
@@ -179,7 +185,7 @@ class CoralBackend(BaseBackend):
       entry_src = work / "entry.c"
       entry_src.write_text(
           # 改为 True 让 entry.c 把 args 作为最后一个参数传给 kernel
-          emit_entry(name, kinds, version=2, with_context=True),
+          emit_entry(name, kinds, version=int(metadata.get("abi_version", 0)), with_context=True),
           encoding="utf-8",
       )
       run(clang, *target, "-O2", "-ffreestanding", "-fno-stack-protector",
