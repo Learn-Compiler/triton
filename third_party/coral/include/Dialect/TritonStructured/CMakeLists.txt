@@ -1,0 +1,6 @@
+set(LLVM_TARGET_DEFINITIONS TritonStructured.td)
+mlir_tablegen(TritonStructuredDialect.h.inc -gen-dialect-decls -dialect=tts)
+mlir_tablegen(TritonStructuredDialect.cpp.inc -gen-dialect-defs -dialect=tts)
+mlir_tablegen(TritonStructuredOps.h.inc -gen-op-decls -dialect=tts)
+mlir_tablegen(TritonStructuredOps.cpp.inc -gen-op-defs -dialect=tts)
+add_public_tablegen_target(TritonStructuredIncGen)

@@ -9,3 +9,22 @@ add_triton_library(TritonCoralTile
   MLIRTransforms
 )
 target_compile_options(TritonCoralTile PRIVATE -O0 -g)
+
+add_library(TritonCoralTileLower STATIC
+  LowerCoralTile.cpp
+)
+add_dependencies(TritonCoralTileLower CoralDialectIncGen)
+target_include_directories(TritonCoralTileLower PUBLIC
+  ${CMAKE_SOURCE_DIR}/third_party/coral/include/Transforms/Tile
+  ${CMAKE_SOURCE_DIR}/third_party/coral/include/Dialect/Coral
+  ${CMAKE_BINARY_DIR}/third_party/coral/include/Dialect/Coral
+)
+target_link_libraries(TritonCoralTileLower PUBLIC
+  TritonCoralComputeDialect
+  MLIRFuncDialect
+  MLIRLinalgDialect
+  MLIRMemRefDialect
+  MLIRIR
+  MLIRTransforms
+)
+set_target_properties(TritonCoralTileLower PROPERTIES POSITION_INDEPENDENT_CODE ON)

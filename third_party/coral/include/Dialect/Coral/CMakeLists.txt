@@ -1,0 +1,6 @@
+set(LLVM_TARGET_DEFINITIONS Coral.td)
+mlir_tablegen(CoralDialect.h.inc -gen-dialect-decls -dialect=coral)
+mlir_tablegen(CoralDialect.cpp.inc -gen-dialect-defs -dialect=coral)
+mlir_tablegen(CoralOps.h.inc -gen-op-decls -op-include-regex=coral\\..*)
+mlir_tablegen(CoralOps.cpp.inc -gen-op-defs -op-include-regex=coral\\..*)
+add_public_tablegen_target(CoralDialectIncGen)
