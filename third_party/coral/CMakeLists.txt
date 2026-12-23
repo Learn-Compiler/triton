@@ -1,6 +1,8 @@
 if(TRITON_BUILD_PYTHON_MODULE)
   include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
   include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+  include_directories(${CMAKE_CURRENT_BINARY_DIR}/include/Dialect/TritonStructured)
+  include_directories(${CMAKE_CURRENT_BINARY_DIR}/include/Dialect/Coral)
 
   add_subdirectory(include/TritonCoralToLLVM)
   add_subdirectory(include/Dialect/TritonStructured)
@@ -27,6 +29,22 @@ if(TRITON_BUILD_PYTHON_MODULE)
 
     LINK_LIBS
     TritonCoralToLLVM
+    TritonCoralStructuredDialect
+    TritonCoralComputeDialect
+    TritonCoralAnalysis
+    TritonCoralToStructured
+    TritonCoralStructuredToMemref
+    TritonCoralDotToLinalg
+    TritonCoralTileLower
+    TritonCoralOpt
+    MLIRArithDialect
+    MLIRBufferizationDialect
+    MLIRFuncDialect
+    MLIRFuncInlinerExtension
+    MLIRLinalgDialect
+    MLIRMemRefDialect
+    MLIRSCFDialect
+    MLIRTensorDialect
   )
   target_link_libraries(TritonCoral PRIVATE Python3::Module nanobind-static)
 endif()

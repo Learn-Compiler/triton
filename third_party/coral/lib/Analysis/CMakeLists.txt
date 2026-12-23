@@ -15,3 +15,5 @@ target_link_libraries(TritonCoralAnalysis PUBLIC
   MLIRIR
 )
 set_target_properties(TritonCoralAnalysis PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_compile_options(TritonCoralAnalysis PRIVATE -fno-rtti -fno-exceptions)

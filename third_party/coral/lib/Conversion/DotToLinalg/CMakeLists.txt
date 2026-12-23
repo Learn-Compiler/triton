@@ -10,3 +10,5 @@ target_link_libraries(TritonCoralDotToLinalg PUBLIC
   MLIRTransforms
 )
 set_target_properties(TritonCoralDotToLinalg PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_compile_options(TritonCoralDotToLinalg PRIVATE -fno-rtti -fno-exceptions)

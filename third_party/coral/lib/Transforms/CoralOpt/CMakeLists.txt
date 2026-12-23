@@ -28,3 +28,5 @@ target_link_libraries(TritonCoralOpt PUBLIC
   MLIRSupport
 )
 set_target_properties(TritonCoralOpt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_compile_options(TritonCoralOpt PRIVATE -fno-rtti -fno-exceptions)

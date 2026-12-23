@@ -28,3 +28,5 @@ target_link_libraries(TritonCoralTileLower PUBLIC
   MLIRTransforms
 )
 set_target_properties(TritonCoralTileLower PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_compile_options(TritonCoralTileLower PRIVATE -fno-rtti -fno-exceptions)

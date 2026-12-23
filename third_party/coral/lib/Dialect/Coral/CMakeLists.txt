@@ -13,3 +13,5 @@ target_link_libraries(TritonCoralComputeDialect PUBLIC
   MLIRSupport
 )
 set_target_properties(TritonCoralComputeDialect PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_compile_options(TritonCoralComputeDialect PRIVATE -fno-rtti -fno-exceptions)

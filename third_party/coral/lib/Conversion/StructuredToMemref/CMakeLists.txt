@@ -29,5 +29,17 @@ target_link_libraries(TritonCoralStructuredToMemref PUBLIC
   MLIRTensorTransforms
   MLIRTransforms
   MLIRPass
+  MLIRMathToLibm
+  MLIRAffineToStandard
+  MLIRSCFToControlFlow
+  MLIRMemRefToLLVM
+  MLIRArithToLLVM
+  MLIRMathToLLVM
+  MLIRFuncToLLVM
+  MLIRControlFlowToLLVM
+  MLIRUBToLLVM
+  MLIRReconcileUnrealizedCasts
 )
 set_target_properties(TritonCoralStructuredToMemref PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_compile_options(TritonCoralStructuredToMemref PRIVATE -fno-rtti -fno-exceptions)

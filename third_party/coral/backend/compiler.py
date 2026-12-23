@@ -61,6 +61,7 @@ class CoralOptions:
   launch_cooperative_grid: bool = False
   instrumentation_mode: str = ""
   fpsan_homomorphic_casts: bool = False
+  enable_coral_opt: bool = False
 
   def hash(self):
     key = "_".join([f"{k}-{v}" for k, v in self.__dict__.items()])
@@ -83,7 +84,7 @@ class CoralBackend(BaseBackend):
 
   def hash(self) -> str:
     digest = hashlib.sha256(
-        repr((self.target, _CORAL_TARGET, _CORAL_FLAGS, _aot_opt(), os.environ.get("CORAL_ENABLE_RVV", "0"))).encode()
+        repr((self.target, _CORAL_TARGET, _CORAL_FLAGS, _aot_opt(), os.environ.get("CORAL_ENABLE_RVV", "0"), os.environ.get("CORAL_ENABLE_OPT", "0"), os.environ.get("CORAL_PIPELINE", "direct"))).encode()
     )
     for name in (*_RUNTIME_FILES, *_RUNTIME_EXTRA_SRCS):
       digest.update(name.encode())
@@ -106,7 +107,7 @@ class CoralBackend(BaseBackend):
     return CoralOptions(**opts)
 
   def load_dialects(self, context) -> None:
-    pass
+    coral.load_dialects(context)
 
   def pack_metadata(self, metadata):
     return (
@@ -158,7 +159,13 @@ class CoralBackend(BaseBackend):
   def make_llir(src, metadata, options):
     pm = ir.pass_manager(src.context)
     pm.enable_debug()
-    coral.passes.add_to_llvmir(pm)
+    pipeline = os.environ.get("CORAL_PIPELINE", "direct")
+    if pipeline == "structured":
+      coral.passes.add_coral_structured_pipeline(pm)
+    else:
+      if options.enable_coral_opt or os.environ.get("CORAL_ENABLE_OPT", "0") == "1":
+        coral.passes.add_coral_opt_pipeline(pm)
+      coral.passes.add_to_llvmir(pm)
     pm.run(src, "coral_make_llir")
     context = llvm.context()
     return str(llvm.to_module(src, context))
