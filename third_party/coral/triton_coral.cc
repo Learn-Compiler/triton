@@ -187,7 +187,7 @@ void init_triton_coral(py::module_ &m) {
   });
   passes.def("add_coral_structured_pipeline",
              [](mlir::PassManager &pm, int64_t dtcmBudgetBytes,
-                int64_t rvvVlenBits) {
+                int64_t rvvVlenBits, bool enableZvt) {
                pm.addPass(mlir::tts::createTritonToStructuredPass());
                pm.addNestedPass<mlir::func::FuncOp>(
                    mlir::tts::createStructuredToMemrefPass());
@@ -208,6 +208,10 @@ void init_triton_coral(py::module_ &m) {
                pm.addPass(mlir::createCanonicalizerPass());
                pm.addPass(mlir::createCSEPass());
                addCoralBufferize(pm);
+               if (enableZvt) {
+                 pm.addPass(mlir::coral::createLinalgToCoralTilePass());
+                 pm.addPass(mlir::coral::createCoralTileToDeviceCallPass());
+               }
                {
                  auto &fpm = pm.nest<mlir::func::FuncOp>();
                  fpm.addPass(mlir::coral::createCoralStaticMemoryPlannerPass(
@@ -218,5 +222,6 @@ void init_triton_coral(py::module_ &m) {
                pm.addPass(mlir::tts::createCoralBarePtrWrapperPass());
              },
              py::arg("pm"), py::arg("dtcm_budget_bytes") = 24 * 1024,
-             py::arg("rvv_vlen_bits") = 128);
+             py::arg("rvv_vlen_bits") = 128,
+             py::arg("enable_zvt") = false);
 }
