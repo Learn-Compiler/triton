@@ -58,7 +58,12 @@ def _default_rtl_sim() -> Path:
       sim = Path(env_sim).resolve()
    else:
       workspace = Path(os.environ.get("CORAL_WORKSPACE", str(Path.home() / "work/coral")))
-      sim = (workspace / "coralnpu/out/coral-sim/bin/coral-rvv-sim").resolve()
+      repo_root = Path(__file__).resolve().parents[3]
+      candidates = [
+         workspace / "coralnpu/out/coral-sim/bin/coral-rvv-sim",
+         repo_root.parent / "coral-sim/bin/coral-rvv-sim",
+      ]
+      sim = next((p.resolve() for p in candidates if p.is_file() and os.access(p, os.X_OK)), candidates[0].resolve())
    if not sim.is_file() or not os.access(sim, os.X_OK):
       raise FileNotFoundError(
          f"Coral RTL simulator not found: {sim}"

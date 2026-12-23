@@ -39,7 +39,11 @@ def _sdk_tool(name: str) -> Path:
     sdk_root = Path(root).resolve()
   else:
     repo_root = _BACKEND_DIR.parents[2]
-    sdk_root = (repo_root.parent / "coralnpu-compiler/out/llvm-zvt/install").resolve()
+    candidates = [
+      repo_root.parent / "coralnpu-compiler/out/llvm-zvt/install",
+      repo_root.parent / "llvm-zvt/install",
+    ]
+    sdk_root = next((p.resolve() for p in candidates if (p / "bin" / name).is_file()), candidates[0].resolve())
   tool = sdk_root / "bin" / name
   if not tool.is_file() or not os.access(tool, os.X_OK):
     raise RuntimeError(f"Coral LLVM tool unavailable: {tool}")
