@@ -36,6 +36,9 @@ void init_triton_coral(py::module_ &m) {
   m.doc() = "Python bindings to the Coral Triton backend";
 
   m.def("hello", []() { return "Hello from Coral backend!"; });
+  m.def("can_run_structured", [](mlir::ModuleOp mod) {
+    return mlir::tts::canRunStructuredPipeline(mod);
+  });
 
   m.def("load_dialects", [](mlir::MLIRContext &context) {
     mlir::DialectRegistry registry;

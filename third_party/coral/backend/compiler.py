@@ -84,7 +84,7 @@ class CoralBackend(BaseBackend):
 
   def hash(self) -> str:
     digest = hashlib.sha256(
-        repr((self.target, _CORAL_TARGET, _CORAL_FLAGS, _aot_opt(), os.environ.get("CORAL_ENABLE_RVV", "0"), os.environ.get("CORAL_ENABLE_OPT", "0"), os.environ.get("CORAL_PIPELINE", "direct"))).encode()
+        repr((self.target, _CORAL_TARGET, _CORAL_FLAGS, _aot_opt(), os.environ.get("CORAL_ENABLE_RVV", "0"), os.environ.get("CORAL_ENABLE_OPT", "0"), os.environ.get("CORAL_PIPELINE", "auto"))).encode()
     )
     for name in (*_RUNTIME_FILES, *_RUNTIME_EXTRA_SRCS):
       digest.update(name.encode())
@@ -159,10 +159,16 @@ class CoralBackend(BaseBackend):
   def make_llir(src, metadata, options):
     pm = ir.pass_manager(src.context)
     pm.enable_debug()
-    pipeline = os.environ.get("CORAL_PIPELINE", "direct")
-    if pipeline == "structured":
+    pipeline = os.environ.get("CORAL_PIPELINE", "auto")
+    use_structured = (
+        pipeline == "structured"
+        or (pipeline == "auto" and coral.can_run_structured(src))
+    )
+    if use_structured:
+      metadata["coral_pipeline_used"] = "structured"
       coral.passes.add_coral_structured_pipeline(pm)
     else:
+      metadata["coral_pipeline_used"] = "direct"
       if options.enable_coral_opt or os.environ.get("CORAL_ENABLE_OPT", "0") == "1":
         coral.passes.add_coral_opt_pipeline(pm)
       coral.passes.add_to_llvmir(pm)
