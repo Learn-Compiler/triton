@@ -14,6 +14,7 @@ void addCoralMidEndSliceFusion(mlir::PassManager &pm);
 void addCoralBufferize(mlir::PassManager &pm);
 void addCoralStandardLLVM(mlir::PassManager &pm);
 #include "Transforms/CoralOpt/CoralOptPasses.h"
+#include "Transforms/Tile/LowerCoralTile.h"
 #include "TritonCoralToLLVM/TritonCoralToLLVM.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -169,6 +170,12 @@ void init_triton_coral(py::module_ &m) {
   //        -> Canonicalize/CSE -> OneShotBufferize
   //        -> CoralStaticMemoryPlanner -> CoralSoftwarePipelining
   //        -> StandardLLVM (32-bit index) -> BarePtr Coral ABI wrapper
+  passes.def("add_coral_linalg_to_tile", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::coral::createLinalgToCoralTilePass());
+  });
+  passes.def("add_coral_tile_to_device_call", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::coral::createCoralTileToDeviceCallPass());
+  });
   passes.def("add_coral_triton_to_structured", [](mlir::PassManager &pm) {
     pm.addPass(mlir::tts::createTritonToStructuredPass());
   });

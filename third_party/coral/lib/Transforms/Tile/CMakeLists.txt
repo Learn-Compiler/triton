@@ -6,6 +6,7 @@ add_triton_library(TritonCoralTile
   MLIRArithDialect
   MLIRSCFDialect
   MLIRLLVMDialect
+  MLIRPass
   MLIRTransforms
 )
 target_compile_options(TritonCoralTile PRIVATE -O0 -g)
