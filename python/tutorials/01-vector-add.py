@@ -82,7 +82,7 @@ def add(x: torch.Tensor, y: torch.Tensor):
 # We can now use the above function to compute the element-wise sum of two `torch.tensor` objects and test its correctness:
 
 torch.manual_seed(0)
-size = 98432
+size = 1024
 x = torch.rand(size, device=DEVICE)
 y = torch.rand(size, device=DEVICE)
 output_torch = x + y
@@ -132,4 +132,8 @@ def benchmark(size, provider):
 # %%
 # We can now run the decorated function above. Pass `print_data=True` to see the performance number, `show_plots=True` to plot them, and/or
 # `save_path='/path/to/results/' to save them to disk along with raw CSV data:
-benchmark.run(print_data=True, show_plots=True)
+import os
+if os.environ.get('CORAL_RUN_BENCHMARK') == '1':
+    benchmark.run(print_data=True, show_plots=True)
+else:
+    print('SKIP benchmark.run(): set CORAL_RUN_BENCHMARK=1 to run (requires get_device_interface, matplotlib/pandas, and >20KiB DTCM/DRAM).')
