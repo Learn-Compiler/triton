@@ -1,3 +1,4 @@
+from pathlib import Path
 import os
 import struct
 from runpy import run_path
@@ -106,7 +107,7 @@ for pz in range(5):
             assert out3d[px + 3 * (py + 5 * pz)] == px + 10 * py + 100 * pz + 5000
 print("PASS 3/4: grid_ids_3d LLVM IR (words 2..7) + 75 logical programs on Coral RTL")
 
-# 4. 编译期 BLOCK=2048 拒绝 + 启动期 block_launch.py 负例校验
+# 4. 编译期 BLOCK=2048 拒绝 + 启动期 L03/block_launch.py 负例校验
 try:
     triton.compile(
         ASTSource(masked_other, {"X": "*i32", "Y": "*i32", "N": "i32"}, constexprs={"BLOCK": 2048}),
@@ -116,7 +117,7 @@ try:
 except Exception:
     pass
 
-validate = run_path("third_party/coral/backend/block_launch.py")["validate_vector_add_launch"]
+validate = run_path(str(Path(__file__).resolve().with_name("block_launch.py")))["validate_vector_add_launch"]
 bx, by, bz = (0x1000, 148), (0x2000, 148), (0x3000, 148)
 assert validate(37, 16, bx, by, bx) == (3, 1, 1)
 for bad_args, err in (
