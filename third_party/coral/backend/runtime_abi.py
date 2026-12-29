@@ -77,10 +77,15 @@ _BUFFER_DTYPES = {"*i1": "int1", "*i32": "int32", "*f32": "float32"}
 
 
 def canonical_arg_kind(kind):
-    return {"fp32": "f32", "*fp32": "*f32", "u1": "i1", "*u1": "*i1"}.get(kind, kind)
+    return {
+        "fp32": "f32", "*fp32": "*f32",
+        "fp16": "f16", "*fp16": "*f16",
+        "u8": "i8", "*u8": "*i8",
+        "u1": "i1", "*u1": "*i1",
+    }.get(kind, kind)
 
 
-_PTR_KINDS = {"*i1", "*i8", "*i16", "*i32", "*i64", "*f32", "*fp32"}
+_PTR_KINDS = {"*i1", "*i8", "*u8", "*i16", "*i32", "*i64", "*f16", "*fp16", "*bf16", "*f32", "*fp32"}
 _SCALAR_KINDS = {"i1", "i8", "i16", "i32", "f32", "fp32"}
 
 

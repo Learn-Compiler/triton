@@ -129,7 +129,14 @@ class CoralBackend(BaseBackend):
     )
 
   def get_codegen_implementation(self, options):
-    return {"min_dot_size": lambda lhs, rhs: (16, 16, 16)}
+    import triton.language as tl
+    def _coral_min_dot_size(lhs, rhs):
+      if lhs.scalar in (tl.int8, tl.uint8) and rhs.scalar in (tl.int8, tl.uint8):
+        return (16, 16, 32)
+      if lhs.scalar in (tl.float32, tl.float16, tl.bfloat16) and rhs.scalar == lhs.scalar:
+        return (16, 16, 16)
+      return (16, 16, 16)
+    return {"min_dot_size": _coral_min_dot_size}
 
   def get_module_map(self) -> Dict[str, ModuleType]:
     from . import libdevice

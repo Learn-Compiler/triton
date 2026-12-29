@@ -43,9 +43,9 @@ constexpr llvm::StringLiteral coralDataLayout = "e-m:e-p:32:32-i64:64-n32-S128";
 bool isSupportedScalarType(Type type) {
   if (auto intTy = dyn_cast<IntegerType>(type)) {
     unsigned width = intTy.getWidth();
-    return width == 1 || width == 8 || width == 32 || width == 64;
+    return width == 1 || width == 8 || width == 16 || width == 32 || width == 64;
   }
-  return type.isF32();
+  return type.isF32() || type.isF16() || type.isBF16();
 }
 
 // 指向受支持的标量全局地址空间指针(例如：!tt.ptr<i32>、!tt.ptr<f32>、

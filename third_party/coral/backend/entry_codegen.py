@@ -10,7 +10,11 @@ _ENTRY_TEMPLATE = Path(__file__).with_name("runtime") / "entry.c.in"
 _PTR_C_TYPES = {
     "*i1": "uint8_t *",
     "*i8": "int8_t *",
+    "*u8": "uint8_t *",
     "*i16": "int16_t *",
+    "*f16": "uint16_t *",
+    "*fp16": "uint16_t *",
+    "*bf16": "uint16_t *",
     "*i32": "int32_t *",
     "*i64": "int64_t *",
     "*f32": "float *",
