@@ -16,6 +16,7 @@ target_compile_options(TritonCoralVectorize PRIVATE -O0 -g)
 add_library(TritonCoralRvvVectorize STATIC
   RVVVectorizePipeline.cpp
   CoralReduceToRvvPass.cpp
+  CoralRvvIntrinsicsPass.cpp
 )
 target_compile_options(TritonCoralRvvVectorize PRIVATE -fno-rtti -fno-exceptions)
 target_include_directories(TritonCoralRvvVectorize PRIVATE
