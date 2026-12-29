@@ -513,6 +513,50 @@ struct Structured1DLowerer {
     if (!ret || ret.getNumOperands() != 1 || body.getNumArguments() != 2)
       return red.emitOpError("unsupported reduce body"), failure();
 
+    // Fast path: dispatch standard 1D sum/max/min (f32/i32) directly to
+    // collectives.c RVV 1.0 leaf kernels (vfred*.vs / vred*.vs).
+    auto nonTerm = body.without_terminator();
+    if (std::distance(nonTerm.begin(), nonTerm.end()) == 1 && (elemTy.isF32() || elemTy.isInteger(32))) {
+      Operation &combine = *nonTerm.begin();
+      auto a0 = body.getArgument(0), a1 = body.getArgument(1);
+      bool usesBoth = combine.getNumOperands() == 2 &&
+                      ((combine.getOperand(0) == a0 && combine.getOperand(1) == a1) ||
+                       (combine.getOperand(0) == a1 && combine.getOperand(1) == a0));
+      if (usesBoth && combine.getNumResults() == 1 && ret.getOperand(0) == combine.getResult(0)) {
+        const char *sym = nullptr;
+        if (elemTy.isF32()) {
+          if (isa<arith::AddFOp>(&combine))
+            sym = "coral_rvv_reduce_sum_f32";
+          else if (isa<arith::MaxNumFOp, arith::MaximumFOp>(&combine))
+            sym = "coral_rvv_reduce_max_f32";
+          else if (isa<arith::MinNumFOp, arith::MinimumFOp>(&combine))
+            sym = "coral_rvv_reduce_min_f32";
+        } else {
+          if (isa<arith::AddIOp>(&combine))
+            sym = "coral_rvv_reduce_sum_i32";
+          else if (isa<arith::MaxSIOp>(&combine))
+            sym = "coral_rvv_reduce_max_i32";
+          else if (isa<arith::MinSIOp>(&combine))
+            sym = "coral_rvv_reduce_min_i32";
+        }
+        if (sym) {
+          auto mod = red->getParentOfType<ModuleOp>();
+          auto fnTy = LLVM::LLVMFunctionType::get(elemTy, {llvmPtrTy, i32}, /*isVarArg=*/false);
+          auto callee = mod.lookupSymbol<LLVM::LLVMFuncOp>(sym);
+          if (!callee) {
+            OpBuilder::InsertionGuard mg(b);
+            b.setInsertionPointToStart(mod.getBody());
+            callee = LLVM::LLVMFuncOp::create(b, loc, sym, fnTy);
+          }
+          Value cn = arith::ConstantIntOp::create(b, loc, i32, len);
+          auto call = LLVM::CallOp::create(b, loc, callee, ValueRange{inSlot, cn});
+          scalarMap[red.getResult()[0]] = call.getResult();
+          toErase.push_back(red);
+          return success();
+        }
+      }
+    }
+
     Value c0 = arith::ConstantIntOp::create(b, loc, i32, 0);
     Value c1 = arith::ConstantIntOp::create(b, loc, i32, 1);
     Value cn = arith::ConstantIntOp::create(b, loc, i32, len);

@@ -16,6 +16,10 @@ void addCoralStandardLLVM(mlir::PassManager &pm);
 #include "Transforms/CoralOpt/CoralOptPasses.h"
 #include "Transforms/Tile/LowerCoralTile.h"
 #include "TritonCoralToLLVM/TritonCoralToLLVM.h"
+namespace mlir::coral {
+std::unique_ptr<mlir::Pass> createCoralReduceToRvvPass(int64_t vlenBits, int64_t lmul);
+void addCoralVectorToRVVLLVM(mlir::PassManager &pm, unsigned vlenBits, bool useScalable);
+} // namespace mlir::coral
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -179,6 +183,18 @@ void init_triton_coral(py::module_ &m) {
   passes.def("add_coral_tile_to_device_call", [](mlir::PassManager &pm) {
     pm.addPass(mlir::coral::createCoralTileToDeviceCallPass());
   });
+  passes.def("add_coral_reduce_to_rvv",
+             [](mlir::PassManager &pm, int64_t vlenBits, int64_t lmul) {
+               pm.addNestedPass<mlir::func::FuncOp>(
+                   mlir::coral::createCoralReduceToRvvPass(vlenBits, lmul));
+             },
+             py::arg("pm"), py::arg("vlen_bits") = 128, py::arg("lmul") = 2);
+  passes.def("add_coral_vector_to_rvv_llvm",
+             [](mlir::PassManager &pm, unsigned vlenBits, bool useScalable) {
+               mlir::coral::addCoralVectorToRVVLLVM(pm, vlenBits, useScalable);
+             },
+             py::arg("pm"), py::arg("vlen_bits") = 128,
+             py::arg("use_scalable") = false);
   passes.def("add_coral_triton_to_structured", [](mlir::PassManager &pm) {
     pm.addPass(mlir::tts::createTritonToStructuredPass());
   });

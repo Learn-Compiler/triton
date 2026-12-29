@@ -37,6 +37,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
     TritonCoralDotToLinalg
     TritonCoralTileLower
     TritonCoralOpt
+    TritonCoralRvvVectorize
     MLIRArithDialect
     MLIRBufferizationDialect
     MLIRFuncDialect

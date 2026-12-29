@@ -12,24 +12,38 @@ add_triton_library(TritonCoralVectorize
 )
 target_compile_options(TritonCoralVectorize PRIVATE -O0 -g)
 
-# Ch06 standalone Linalg->Vector->RVV & Reduce->RVV reference passes compiled into a
-# separate object library so they stay syntax/API-checked against locked LLVM 24.
-add_library(TritonCoralRvvRefPasses OBJECT
+# Ch06 RVV Vectorization & Reduce passes linked directly into libtriton.so
+add_library(TritonCoralRvvVectorize STATIC
   RVVVectorizePipeline.cpp
   CoralReduceToRvvPass.cpp
 )
-target_include_directories(TritonCoralRvvRefPasses PRIVATE
+target_compile_options(TritonCoralRvvVectorize PRIVATE -fno-rtti -fno-exceptions)
+target_include_directories(TritonCoralRvvVectorize PRIVATE
   ${CMAKE_SOURCE_DIR}/third_party/coral/include
 )
-target_link_libraries(TritonCoralRvvRefPasses PRIVATE
+target_link_libraries(TritonCoralRvvVectorize PUBLIC
   MLIRVectorToLLVM
-  MLIRLLVMCommonConversion
+  MLIRVectorToSCF
+  MLIRVectorTransforms
+  MLIRLinalgTransforms
   MLIRLinalgDialect
   MLIRVectorDialect
+  MLIRLLVMCommonConversion
+  MLIRMemRefToLLVM
+  MLIRMemRefTransforms
+  MLIRArithToLLVM
+  MLIRMathToLLVM
+  MLIRMathToLibm
+  MLIRFuncToLLVM
+  MLIRControlFlowToLLVM
+  MLIRSCFToControlFlow
+  MLIRAffineToStandard
+  MLIRUBToLLVM
+  MLIRReconcileUnrealizedCasts
   MLIRSCFDialect
   MLIRArithDialect
   MLIRFuncDialect
   MLIRPass
   MLIRTransforms
 )
-set_target_properties(TritonCoralRvvRefPasses PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(TritonCoralRvvVectorize PROPERTIES POSITION_INDEPENDENT_CODE ON)
