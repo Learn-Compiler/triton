@@ -189,6 +189,7 @@ class CoralBackend(BaseBackend):
         coral.passes.add_coral_linalg_to_tile(pm)
         coral.passes.add_coral_tile_to_device_call(pm)
       coral.passes.add_to_llvmir(pm)
+      coral.passes.add_coral_rvv_intrinsics(pm, lmul=2)
     pm.run(src, "coral_make_llir")
     context = llvm.context()
     return str(llvm.to_module(src, context))

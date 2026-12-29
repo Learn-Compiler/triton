@@ -237,6 +237,12 @@ struct Structured1DLowerer {
         continue;
       }
 
+      if (auto scan = dyn_cast<tt::ScanOp>(op)) {
+        if (failed(lowerScanOp(b, scan, toErase)))
+          return failure();
+        continue;
+      }
+
       bool touchesTensor =
           llvm::any_of(op->getOperandTypes(), [](Type t) { return isa<RankedTensorType>(t); }) ||
           llvm::any_of(op->getResultTypes(), [](Type t) { return isa<RankedTensorType>(t); });
@@ -496,6 +502,41 @@ struct Structured1DLowerer {
     return success();
   }
 
+  LogicalResult lowerScanOp(OpBuilder &b, tt::ScanOp scan, SmallVectorImpl<Operation *> &toErase) {
+    Location loc = scan.getLoc();
+    if (scan.getNumOperands() != 1 || scan.getNumResults() != 1 ||
+        scan.getAxis() != 0 || scan.getReverse())
+      return scan.emitOpError("only 1-operand axis=0 forward tt.scan supported"), failure();
+    auto inTy = dyn_cast<RankedTensorType>(scan.getOperand(0).getType());
+    if (!inTy || inTy.getRank() != 1 || !inTy.hasStaticShape() || !inTy.getElementType().isInteger(32))
+      return scan.emitOpError("only 1D static i32 tt.scan supported"), failure();
+    int64_t len = inTy.getDimSize(0);
+    Value inSlot = slotMap.lookup(scan.getOperand(0));
+    if (!inSlot)
+      return scan.emitOpError("scan input slot missing"), failure();
+    Block &body = scan.getRegion().front();
+    auto ret = dyn_cast<tt::ScanReturnOp>(body.getTerminator());
+    auto nonTerm = body.without_terminator();
+    if (!ret || std::distance(nonTerm.begin(), nonTerm.end()) != 1 || !isa<arith::AddIOp>(&*nonTerm.begin()))
+      return scan.emitOpError("only i32 arith.addi (tl.cumsum) tt.scan supported"), failure();
+
+    Value outSlot = allocSlot(loc, len, inTy.getElementType());
+    auto mod = scan->getParentOfType<ModuleOp>();
+    auto voidTy = LLVM::LLVMVoidType::get(b.getContext());
+    auto fnTy = LLVM::LLVMFunctionType::get(voidTy, {llvmPtrTy, llvmPtrTy, i32}, false);
+    auto callee = mod.lookupSymbol<LLVM::LLVMFuncOp>("coral_intr_cumsum_i32");
+    if (!callee) {
+      OpBuilder::InsertionGuard mg(b);
+      b.setInsertionPointToStart(mod.getBody());
+      callee = LLVM::LLVMFuncOp::create(b, loc, "coral_intr_cumsum_i32", fnTy);
+    }
+    Value cn = arith::ConstantIntOp::create(b, loc, i32, len);
+    LLVM::CallOp::create(b, loc, callee, ValueRange{inSlot, outSlot, cn});
+    slotMap[scan.getResult()[0]] = outSlot;
+    toErase.push_back(scan);
+    return success();
+  }
+
   LogicalResult lowerReduceOp(OpBuilder &b, tt::ReduceOp red, SmallVectorImpl<Operation *> &toErase) {
     Location loc = red.getLoc();
     if (red.getNumOperands() != 1 || red.getNumResults() != 1 || red.getAxis() != 0)
@@ -513,7 +554,47 @@ struct Structured1DLowerer {
     if (!ret || ret.getNumOperands() != 1 || body.getNumArguments() != 2)
       return red.emitOpError("unsupported reduce body"), failure();
 
-    // Fast path: dispatch standard 1D sum/max/min (f32/i32) directly to
+    // Route B fast path: detect Triton tl.argmax/tl.argmin second reduce:
+    //   reduce.minsi(select(cmpi eq x, splat(target), make_range(0..N), INT_MAX))
+    // -> coral_intr_find_eq_i32(x, target, N) (vmseq.vx + vfirst.m)
+    {
+      auto nonTermCheck = body.without_terminator();
+      if (elemTy.isInteger(32) && std::distance(nonTermCheck.begin(), nonTermCheck.end()) == 1 &&
+          isa<arith::MinSIOp>(&*nonTermCheck.begin())) {
+        if (auto sel = red.getOperand(0).getDefiningOp<arith::SelectOp>()) {
+          auto cmp = sel.getCondition().getDefiningOp<arith::CmpIOp>();
+          auto rng = sel.getTrueValue().getDefiningOp<tt::MakeRangeOp>();
+          if (cmp && cmp.getPredicate() == arith::CmpIPredicate::eq && rng &&
+              rng.getStart() == 0 && rng.getEnd() == len) {
+            auto splat = cmp.getRhs().getDefiningOp<tt::SplatOp>();
+            Value srcTensor = cmp.getLhs();
+            if (!splat) {
+              splat = cmp.getLhs().getDefiningOp<tt::SplatOp>();
+              srcTensor = cmp.getRhs();
+            }
+            Value srcSlot = splat ? slotMap.lookup(srcTensor) : Value();
+            if (splat && srcSlot) {
+              auto mod = red->getParentOfType<ModuleOp>();
+              auto fnTy = LLVM::LLVMFunctionType::get(i32, {llvmPtrTy, i32, i32}, false);
+              auto callee = mod.lookupSymbol<LLVM::LLVMFuncOp>("coral_intr_find_eq_i32");
+              if (!callee) {
+                OpBuilder::InsertionGuard mg(b);
+                b.setInsertionPointToStart(mod.getBody());
+                callee = LLVM::LLVMFuncOp::create(b, loc, "coral_intr_find_eq_i32", fnTy);
+              }
+              Value target = mapScalar(splat.getSrc());
+              Value cn = arith::ConstantIntOp::create(b, loc, i32, len);
+              auto call = LLVM::CallOp::create(b, loc, callee, ValueRange{srcSlot, target, cn});
+              scalarMap[red.getResult()[0]] = call.getResult();
+              toErase.push_back(red);
+              return success();
+            }
+          }
+        }
+      }
+    }
+
+    // Fast path: dispatch standard 1D sum/max/min (f32/i32) & u32 bitwise/unsigned ops to
     // collectives.c RVV 1.0 leaf kernels (vfred*.vs / vred*.vs).
     auto nonTerm = body.without_terminator();
     if (std::distance(nonTerm.begin(), nonTerm.end()) == 1 && (elemTy.isF32() || elemTy.isInteger(32))) {
@@ -538,6 +619,16 @@ struct Structured1DLowerer {
             sym = "coral_rvv_reduce_max_i32";
           else if (isa<arith::MinSIOp>(&combine))
             sym = "coral_rvv_reduce_min_i32";
+          else if (isa<arith::MaxUIOp>(&combine))
+            sym = "coral_rvv_reduce_maxu_u32";
+          else if (isa<arith::MinUIOp>(&combine))
+            sym = "coral_rvv_reduce_minu_u32";
+          else if (isa<arith::AndIOp>(&combine))
+            sym = "coral_rvv_reduce_and_u32";
+          else if (isa<arith::OrIOp>(&combine))
+            sym = "coral_rvv_reduce_or_u32";
+          else if (isa<arith::XOrIOp>(&combine))
+            sym = "coral_rvv_reduce_xor_u32";
         }
         if (sym) {
           auto mod = red->getParentOfType<ModuleOp>();
@@ -693,7 +784,7 @@ static bool needsStructured1DLowering(tt::FuncOp func) {
   bool hasTensor = false;
   bool needsStruct = false;
   func.walk([&](Operation *op) {
-    if (isa<tt::ReduceOp, tt::ExternElementwiseOp>(op) ||
+    if (isa<tt::ReduceOp, tt::ScanOp, tt::ExternElementwiseOp>(op) ||
         op->getName().getDialectNamespace() == math::MathDialect::getDialectNamespace()) {
       for (Type t : op->getOperandTypes())
         if (isa<RankedTensorType>(t))
