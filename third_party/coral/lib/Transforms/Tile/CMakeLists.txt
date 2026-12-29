@@ -13,6 +13,7 @@ target_compile_options(TritonCoralTile PRIVATE -O0 -g)
 
 add_library(TritonCoralTileLower STATIC
   LowerCoralTile.cpp
+  CoralZvtIntrinsicsPass.cpp
 )
 add_dependencies(TritonCoralTileLower CoralDialectIncGen)
 target_include_directories(TritonCoralTileLower PUBLIC
@@ -25,6 +26,7 @@ target_link_libraries(TritonCoralTileLower PUBLIC
   MLIRFuncDialect
   MLIRLinalgDialect
   MLIRMemRefDialect
+  MLIRLLVMDialect
   MLIRIR
   MLIRTransforms
 )

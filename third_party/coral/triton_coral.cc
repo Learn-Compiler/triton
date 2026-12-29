@@ -19,6 +19,7 @@ void addCoralStandardLLVM(mlir::PassManager &pm);
 namespace mlir::coral {
 std::unique_ptr<mlir::Pass> createCoralReduceToRvvPass(int64_t vlenBits, int64_t lmul, int64_t numAcc);
 std::unique_ptr<mlir::Pass> createCoralRvvIntrinsicsPass(int64_t lmul);
+std::unique_ptr<mlir::Pass> createCoralZvtIntrinsicsPass();
 void addCoralVectorToRVVLLVM(mlir::PassManager &pm, unsigned vlenBits, bool useScalable,
                              int64_t lmul, bool fastMathReduce);
 } // namespace mlir::coral
@@ -184,6 +185,9 @@ void init_triton_coral(py::module_ &m) {
   });
   passes.def("add_coral_tile_to_device_call", [](mlir::PassManager &pm) {
     pm.addPass(mlir::coral::createCoralTileToDeviceCallPass());
+  });
+  passes.def("add_coral_zvt_intrinsics", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::coral::createCoralZvtIntrinsicsPass());
   });
   passes.def("add_coral_reduce_to_rvv",
              [](mlir::PassManager &pm, int64_t vlenBits, int64_t lmul, int64_t numAcc) {
